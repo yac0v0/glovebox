@@ -52,6 +52,41 @@ fn main() {
             let task = args[1..].join(" ");
             store.start_run(&task).map(|r| serde_json::to_string_pretty(&r).unwrap())
         }
+        "checkpoint" => {
+            // checkpoint <run-id> <risk:low|high> <note...>
+            let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let risk = args.get(2).cloned().unwrap_or_else(|| "low".into());
+            store.report_checkpoint(id, &args[3..].join(" "), &risk)
+                .map(|r| serde_json::to_string_pretty(&r).unwrap())
+        }
+        "intervene" => {
+            // Human glove only (CLI/workbench): continue | switch | abort
+            let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            store.intervene(id, args.get(2).map(|s| s.as_str()).unwrap_or(""))
+                .map(|r| serde_json::to_string_pretty(&r).unwrap())
+        }
+        "fail" => {
+            let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            store.fail_and_reroute(id, &args[2..].join(" "))
+                .map(|r| serde_json::to_string_pretty(&r).unwrap())
+        }
+        "complete" => {
+            let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            store.complete_run(id, &args[2..].join(" "))
+                .map(|r| serde_json::to_string_pretty(&r).unwrap())
+        }
+        "tools" => {
+            let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            store.list_tools(id).map(|t| serde_json::to_string_pretty(&t).unwrap())
+        }
+        "eval-reverse" => store.evaluate_route(&[
+            EvalCase { task: "安卓 apk 逆向 jadx 看授权逻辑".into(), expect_skill_contains: "安卓 APK".into() },
+            EvalCase { task: "vmprotect 虚拟化保护反调试".into(), expect_skill_contains: "VMProtect".into() },
+            EvalCase { task: "upx 脱壳加壳".into(), expect_skill_contains: "UPX".into() },
+            EvalCase { task: "协议逆向抓包私有协议".into(), expect_skill_contains: "协议逆向".into() },
+            EvalCase { task: "wasm jsvmp 还原".into(), expect_skill_contains: "WASM".into() },
+            EvalCase { task: ".net dnspy 混淆逆向".into(), expect_skill_contains: ".NET".into() },
+        ]).map(|r| serde_json::to_string_pretty(&r).unwrap()),
         "trajectory" => {
             let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             store.run_trajectory(id)
@@ -93,9 +128,31 @@ fn main() {
             }
         }
         "probe" => {
+            // probe <id> [--deep <tool> [json-args]] [--timeout <secs>]
             let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let mut deep: Option<(String, serde_json::Value)> = None;
+            let mut timeout = 15u64;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--deep" if i + 1 < args.len() => {
+                        let tool = args[i + 1].clone();
+                        let a = args.get(i + 2)
+                            .and_then(|x| serde_json::from_str(x).ok())
+                            .unwrap_or_else(|| json!({}));
+                        deep = Some((tool, a));
+                        i += if args.get(i + 2).map(|x| x.starts_with('{')).unwrap_or(false) { 3 } else { 2 };
+                    }
+                    "--timeout" if i + 1 < args.len() => {
+                        timeout = args[i + 1].parse().unwrap_or(15);
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
             store
-                .probe_and_record(id, Duration::from_secs(15))
+                .probe_and_record_deep(id, Duration::from_secs(timeout),
+                    deep.as_ref().map(|(t, a)| (t.as_str(), a.clone())))
                 .map(|p| serde_json::to_string_pretty(&p).unwrap())
         }
         "ingest-skill" => {
@@ -128,7 +185,7 @@ fn main() {
             run_mcp_server(&store);
             return;
         }
-        _ => Ok("glovebox commands: seed | route <task> | list | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | mcp".into()),
+        _ => Ok("glovebox commands: seed | seed-reverse | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | mcp".into()),
     };
     match result {
         Ok(out) => println!("{out}"),
@@ -153,8 +210,16 @@ fn tool_defs() -> Value {
          "inputSchema":{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}},
         {"name":"report_outcome","description":"Report a finished run as evidence; updates the (MCP, skill) combination success rate.",
          "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"mcp_id":{"type":"integer"},"skill_id":{"type":"integer"},"tier":{"type":"integer"},"success":{"type":"boolean"},"detail":{"type":"string"}},"required":["task","mcp_id","skill_id","success"]}},
-        {"name":"report_checkpoint","description":"Report an execution checkpoint for the workbench glass view.",
-         "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"step":{"type":"string"},"status":{"type":"string"}},"required":["task","step","status"]}},
+        {"name":"start_run","description":"Start a run: pins the top routed (MCP, skill) combination and returns run_id for checkpoints/outcomes.",
+         "inputSchema":{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}},
+        {"name":"report_checkpoint","description":"Report an execution checkpoint on a run. risk=high pauses the run for human glove intervention; the agent cannot resume it by itself.",
+         "inputSchema":{"type":"object","properties":{"run_id":{"type":"integer"},"step":{"type":"string"},"risk":{"type":"string","enum":["low","high"]}},"required":["run_id","step"]}},
+        {"name":"fail_and_reroute","description":"Mark the current combination failed; Glovebox reroutes outward (bound -> same-tag -> adjacent-tag exploration), never retrying a tried combination.",
+         "inputSchema":{"type":"object","properties":{"run_id":{"type":"integer"},"detail":{"type":"string"}},"required":["run_id","detail"]}},
+        {"name":"complete_run","description":"Complete a run with evidence detail; updates combination success rate.",
+         "inputSchema":{"type":"object","properties":{"run_id":{"type":"integer"},"detail":{"type":"string"}},"required":["run_id","detail"]}},
+        {"name":"run_trajectory","description":"Export a run trajectory (events, tried combinations, chain hops) as evidence.",
+         "inputSchema":{"type":"object","properties":{"run_id":{"type":"integer"}},"required":["run_id"]}},
         {"name":"submit_skill_draft","description":"Submit an experience draft (SKILL.md) after a successful run. Enters ingestion; user approval required before it can route.",
          "inputSchema":{"type":"object","properties":{"skill_md":{"type":"string"},"reason":{"type":"string"}},"required":["skill_md"]}},
         {"name":"propose_add_mcp","description":"Propose adding an MCP server. AI may propose, never add: the user approves in the workbench.",
@@ -182,9 +247,23 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> std::result::Result<Val
             )
             .map(|id| json!({"evidence_id": id}))
             .map_err(|e| e.to_string()),
+        "start_run" => store.start_run(&s("task"))
+            .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
         "report_checkpoint" => {
-            Ok(json!({"recorded": true, "step": s("step"), "status": s("status")}))
+            let run_id = args["run_id"].as_i64().unwrap_or(0);
+            if run_id == 0 {
+                return Err("run_id required: call start_run first (checkpoints are recorded on a real run, never faked)".into());
+            }
+            let risk = if s("risk").is_empty() { "low".to_string() } else { s("risk") };
+            store.report_checkpoint(run_id, &s("step"), &risk)
+                .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string())
         }
+        "fail_and_reroute" => store.fail_and_reroute(args["run_id"].as_i64().unwrap_or(0), &s("detail"))
+            .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
+        "complete_run" => store.complete_run(args["run_id"].as_i64().unwrap_or(0), &s("detail"))
+            .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
+        "run_trajectory" => store.run_trajectory(args["run_id"].as_i64().unwrap_or(0))
+            .map(|t| json!({"trajectory": t})).map_err(|e| e.to_string()),
         "submit_skill_draft" => store
             .propose(
                 "skill_draft",

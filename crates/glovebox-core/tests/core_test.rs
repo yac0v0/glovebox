@@ -233,7 +233,7 @@ fn chain_depth_cap_and_permission_shrink() {
 fn reverse_catalog_seeds_and_routes_with_confidence() {
     let store = Store::open_memory().unwrap();
     let (mcps, manuals) = store.seed_reverse_catalog().unwrap();
-    assert_eq!(mcps, 8);
+    assert_eq!(mcps, 9);
     assert_eq!(manuals, 17);
     // Idempotent re-seed.
     let (_, manuals2) = store.seed_reverse_catalog().unwrap();
@@ -254,4 +254,76 @@ fn reverse_catalog_seeds_and_routes_with_confidence() {
     assert_eq!(store.isolation_policy(ida.id).unwrap(), "checkpoint-writes");
     assert_eq!(source_trust("builtin"), "trusted");
     assert_eq!(source_trust("ai_draft"), "untrusted");
+}
+
+#[test]
+fn probe_http_mcp_sse_and_session() {
+    // Real TCP HTTP MCP endpoint answering SSE with a session id.
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let (status, body) = if req.contains("\"initialize\"") {
+                ("200 OK", "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"http-tiny\",\"version\":\"1.2\"}}}\n\n".to_string())
+            } else if req.contains("tools/list") {
+                assert!(req.to_ascii_lowercase().contains("mcp-session-id: sess-1"), "session must be echoed: {req}");
+                ("200 OK", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"decompile\",\"description\":\"decompile\"},{\"name\":\"patch_bytes\",\"description\":\"patch bytes\"}]}}".to_string())
+            } else {
+                ("202 Accepted", String::new())
+            };
+            let resp = format!("HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            sock.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+    let probe = probe_http_mcp(&format!("http://127.0.0.1:{port}/mcp"), Duration::from_secs(10)).unwrap();
+    assert_eq!(probe.server_name, "http-tiny");
+    assert_eq!(probe.tools.len(), 2);
+    assert!(probe.tools.iter().any(|(n, _, r)| n == "patch_bytes" && r == "write"));
+    // https is refused clearly, not silently mishandled.
+    assert!(probe_http_mcp("https://example.com/mcp", Duration::from_secs(2)).is_err());
+}
+
+#[test]
+fn probe_stdio_skips_banner_and_quoted_args() {
+    assert_eq!(split_command_line(r#"uvx --from "a b" tool"#), vec!["uvx", "--from", "a b", "tool"]);
+    let dir = std::env::temp_dir().join(format!("glovebox-probe-banner-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("banner mcp.py");
+    std::fs::write(&script, r#"
+import sys, json
+print("banner: server starting", flush=True)
+for line in sys.stdin:
+    try: req = json.loads(line)
+    except Exception: continue
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info"}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"serverInfo":{"name":"banner","version":"0.1"}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"tools":[{"name":"read_x","description":"read"}]}}), flush=True)
+"#).unwrap();
+    let cmd = format!("python3 \"{}\"", script.display());
+    let probe = probe_stdio_mcp(&cmd, Duration::from_secs(10)).unwrap();
+    assert_eq!(probe.server_name, "banner");
+    assert_eq!(probe.tools.len(), 1);
+}
+
+
+#[test]
+fn deep_probe_judges_bridge_upstream_error_as_failure() {
+    // jadx bridge with GUI down: isError=false but error payload.
+    let resp = serde_json::json!({"jsonrpc":"2.0","id":3,"result":{
+        "content":[{"type":"text","text":"{\"error\":\"Cannot connect to JADX plugin\"}"}],
+        "isError":false,
+        "structuredContent":{"error":"Cannot connect to JADX plugin"}}});
+    let (ok, detail) = judge_deep_call(&resp);
+    assert!(!ok && detail.contains("Cannot connect"));
+    let good = serde_json::json!({"jsonrpc":"2.0","id":3,"result":{
+        "content":[{"type":"text","text":"[{\"id\":\"local\"}]"}],"isError":false}});
+    assert!(judge_deep_call(&good).0);
 }

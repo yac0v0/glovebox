@@ -59,13 +59,13 @@ cargo build --release -p glovebox
 }
 ```
 
-工作台 MCP 工具：`route_task`、`report_checkpoint`、`report_outcome`、`submit_skill_draft`、`propose_add_mcp`、`list_library`。
+工作台 MCP 工具：`route_task`、`start_run`、`report_checkpoint`、`fail_and_reroute`、`complete_run`、`run_trajectory`、`report_outcome`、`submit_skill_draft`、`propose_add_mcp`、`list_library`（干预 intervene 只在 CLI/工作台，Agent 不能自批）。
 
 添加 MCP 与手册：
 
 ```bash
 ./target/release/glovebox add-mcp "My MCP" my-mcp --stdio --tags 逆向
-./target/release/glovebox probe <mcp-id>
+./target/release/glovebox probe <mcp-id> --deep <只读工具>   # 深探针真调用，桥宿主没起不转正
 ./target/release/glovebox ingest-skill examples/skills/license-check-reverse.md
 ./target/release/glovebox proposals
 ./target/release/glovebox approve-proposal <id>
@@ -81,7 +81,7 @@ cd src-tauri && cargo build --release
 
 ## 状态
 
-v0.1 内核原型：注册表、标签路由三梯队、组合成功率、MCP 探针、Skill 入库状态机、AI 提议队列、运行证据、CLI 与工作台 MCP server 已真实跑通（`cargo test` 全绿，含真实 stdio MCP 探针与协议往返测试）。桌面壳骨架已就绪，三平台构建由 CI 验证。样例数据为逆向场景演示登记，不连真实工具链。
+v0.1 内核：注册表、标签路由、组合成功率、stdio+HTTP MCP 探针（深探针真调用才转正）、Skill 入库状态机、AI 提议队列、run 生命周期与轨迹、CLI 与工作台 MCP server。逆向垂直已真连 REA（288 工具）与 frida-mcp（13 工具）深探针转正；jadx/Ghidra 桥浅探针通、深探针因宿主未起被拦在 trial。证据见 `docs/probe-evidence-2026-12-28.md`，`cargo test` 16/16。桌面壳骨架就绪，三平台构建由 CI 验证。
 
 路线图：真实工具链垂直验证 → 手册格式开放与多场景 → 手册分享/可信注册表 → 三维视图 → 副经理统一队列。
 

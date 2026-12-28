@@ -855,166 +855,361 @@ pub struct ProbeResult {
     pub tools: Vec<(String, String, String)>, // name, description, risk
     pub snapshot_hash: String,
     pub latency_ms: u64,
+    /// Deep probe: an actual tools/call. Bridge servers (jadx/Ghidra)
+    /// list tools statically even when their host app is down, so
+    /// tools/list alone must never promote them.
+    pub deep: Option<DeepProbe>,
 }
 
-fn read_line_timeout(child: &mut Child, timeout: Duration) -> Result<String> {
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| Error::Msg("no stdout".into()))?;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let _ = reader.read_line(&mut line);
-        let _ = tx.send((line, reader));
-    });
-    match rx.recv_timeout(timeout) {
-        Ok((line, reader)) => {
-            // Put the reader back is not possible; caller keeps one probe
-            // short-lived, so we return the line and drop the reader.
-            drop(reader);
-            Ok(line)
-        }
-        Err(_) => msg("probe timed out waiting for MCP response"),
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeepProbe {
+    pub tool: String,
+    pub ok: bool,
+    pub detail: String,
 }
 
-/// Probe a stdio MCP server: spawn it, send `initialize`, then
-/// `tools/list`, classify tool risk, hash the tool snapshot.
-/// This is a real protocol probe against a real process.
-pub fn probe_stdio_mcp(command_line: &str, timeout: Duration) -> Result<ProbeResult> {
-    let parts: Vec<&str> = command_line.split_whitespace().collect();
-    if parts.is_empty() {
-        return msg("empty command");
+/// Judge a tools/call response. Some bridges report upstream failure
+/// as a normal result carrying an `error` payload with isError=false;
+/// that is a failed deep probe, not a success.
+pub fn judge_deep_call(resp: &serde_json::Value) -> (bool, String) {
+    if let Some(err) = resp.get("error") {
+        return (false, format!("jsonrpc error: {err}"));
     }
-    let started = Instant::now();
-    let mut child = Command::new(parts[0])
-        .args(&parts[1..])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| Error::Msg("no stdin".into()))?;
-    let init = serde_json::json!({
-        "jsonrpc":"2.0","id":1,"method":"initialize",
-        "params":{"protocolVersion":"2024-11-05","capabilities":{},
-                  "clientInfo":{"name":"glovebox-probe","version":"0.1.0"}}
-    });
-    writeln!(stdin, "{init}")?;
-    stdin.flush()?;
-    let line = read_line_timeout(&mut child, timeout);
-    let line = match line {
-        Ok(l) => l,
-        Err(e) => {
-            let _ = child.kill();
-            return Err(e);
-        }
-    };
-    let init_resp: serde_json::Value = serde_json::from_str(&line)
-        .map_err(|e| Error::Msg(format!("bad initialize response: {e}")))?;
-    let server_name = init_resp["result"]["serverInfo"]["name"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    let server_version = init_resp["result"]["serverInfo"]["version"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    // NOTE: stdout reader was consumed by the timeout helper, so a second
-    // request cannot be read from the same child. Restart the process for
-    // tools/list to keep the probe simple and robust.
-    let _ = child.kill();
-    let _ = child.wait();
-
-    let mut child2 = Command::new(parts[0])
-        .args(&parts[1..])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdin2 = child2
-        .stdin
-        .take()
-        .ok_or_else(|| Error::Msg("no stdin".into()))?;
-    writeln!(stdin2, "{init}")?;
-    writeln!(
-        stdin2,
-        "{}",
-        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"})
-    )?;
-    writeln!(
-        stdin2,
-        "{}",
-        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
-    )?;
-    stdin2.flush()?;
-    // Read lines until the id=2 response arrives.
-    let stdout2 = child2
-        .stdout
-        .take()
-        .ok_or_else(|| Error::Msg("no stdout".into()))?;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stdout2);
-        for l in reader.lines() {
-            match l {
-                Ok(line) => {
-                    if tx.send(line).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+    let result = &resp["result"];
+    if result["isError"] == true {
+        return (false, format!("isError: {}", result["content"]));
+    }
+    if let Some(err) = result["structuredContent"].get("error") {
+        return (false, format!("upstream error: {err}"));
+    }
+    if let Some(text) = result["content"][0]["text"].as_str() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+            if let Some(err) = v.get("error") {
+                return (false, format!("upstream error: {err}"));
             }
         }
-    });
+        let preview: String = text.chars().take(300).collect();
+        return (true, preview);
+    }
+    (true, "ok".into())
+}
+
+
+/// Split a command line honoring single/double quotes and backslash
+/// escapes, so paths with spaces survive (`"C:\Program Files\..."`).
+pub fn split_command_line(command_line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command_line.chars().peekable();
+    let mut has = false;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(n) = chars.next() { cur.push(n); }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => { quote = Some(c); has = true; }
+                '\\' => { if let Some(n) = chars.next() { cur.push(n); has = true; } }
+                c if c.is_whitespace() => {
+                    if has || !cur.is_empty() { out.push(std::mem::take(&mut cur)); has = false; }
+                }
+                c => { cur.push(c); has = true; }
+            },
+        }
+    }
+    if has || !cur.is_empty() { out.push(cur); }
+    out
+}
+
+fn extract_tools(v: &serde_json::Value) -> Vec<(String, String, String)> {
     let mut tools = Vec::new();
-    let deadline = Instant::now() + timeout;
-    loop {
-        let remain = deadline.saturating_duration_since(Instant::now());
-        if remain.is_zero() {
-            let _ = child2.kill();
-            return msg("probe timed out waiting for tools/list");
-        }
-        match rx.recv_timeout(remain) {
-            Ok(line) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                    if v["id"] == 2 {
-                        if let Some(arr) = v["result"]["tools"].as_array() {
-                            for t in arr {
-                                let name = t["name"].as_str().unwrap_or("").to_string();
-                                let desc = t["description"].as_str().unwrap_or("").to_string();
-                                let risk = classify_tool_risk(&name, &desc).to_string();
-                                tools.push((name, desc, risk));
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-            Err(_) => {
-                let _ = child2.kill();
-                return msg("probe timed out waiting for tools/list");
-            }
+    if let Some(arr) = v["result"]["tools"].as_array() {
+        for t in arr {
+            let name = t["name"].as_str().unwrap_or("").to_string();
+            if name.is_empty() { continue; }
+            let desc = t["description"].as_str().unwrap_or("").to_string();
+            let risk = classify_tool_risk(&name, &desc).to_string();
+            tools.push((name, desc, risk));
         }
     }
-    let _ = child2.kill();
-    let _ = child2.wait();
-    let snapshot = tools
-        .iter()
-        .map(|(n, d, r)| format!("{n}|{d}|{r}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok(ProbeResult {
+    tools
+}
+
+fn finish_probe(server_name: String, server_version: String,
+                tools: Vec<(String, String, String)>, started: Instant) -> ProbeResult {
+    let snapshot = tools.iter().map(|(n, d, r)| format!("{n}|{d}|{r}"))
+        .collect::<Vec<_>>().join("\n");
+    ProbeResult {
         server_name,
         server_version,
         snapshot_hash: content_hash(&snapshot),
         tools,
         latency_ms: started.elapsed().as_millis() as u64,
+        deep: None,
+    }
+}
+
+fn init_request() -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"2024-11-05","capabilities":{},
+                  "clientInfo":{"name":"glovebox-probe","version":"0.1.0"}}
     })
+}
+
+/// Probe a stdio MCP server in a single process: `initialize`, then
+/// `tools/list`. Non-JSON banner lines and server notifications are
+/// skipped while waiting for the matching response id. A real
+/// protocol probe against a real process.
+pub fn probe_stdio_mcp(command_line: &str, timeout: Duration) -> Result<ProbeResult> {
+    probe_stdio_mcp_deep(command_line, timeout, None)
+}
+
+pub fn probe_stdio_mcp_deep(command_line: &str, timeout: Duration,
+                            deep: Option<(&str, serde_json::Value)>) -> Result<ProbeResult> {
+    let parts = split_command_line(command_line);
+    if parts.is_empty() {
+        return msg("empty command");
+    }
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut child = Command::new(&parts[0])
+        .args(&parts[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| Error::Msg(format!("spawn {}: {e}", parts[0])))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| Error::Msg("no stdin".into()))?;
+    let stdout = child.stdout.take().ok_or_else(|| Error::Msg("no stdout".into()))?;
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for l in BufReader::new(stdout).lines() {
+            match l {
+                Ok(line) => { if tx.send(line).is_err() { break; } }
+                Err(_) => break,
+            }
+        }
+    });
+    let wait_id = |rx: &mpsc::Receiver<String>, id: i64| -> Result<serde_json::Value> {
+        loop {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                return msg(format!("probe timed out waiting for response id={id}"));
+            }
+            match rx.recv_timeout(remain) {
+                Ok(line) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                        if v["id"] == id {
+                            if let Some(err) = v.get("error") {
+                                return msg(format!("MCP error response: {err}"));
+                            }
+                            return Ok(v);
+                        }
+                    }
+                    // banner / notification / other id: keep waiting
+                }
+                Err(_) => return msg(format!("probe timed out waiting for response id={id}")),
+            }
+        }
+    };
+    let result = (|| -> Result<ProbeResult> {
+        writeln!(stdin, "{}", init_request())?;
+        stdin.flush()?;
+        let init_resp = wait_id(&rx, 1)?;
+        let server_name = init_resp["result"]["serverInfo"]["name"].as_str().unwrap_or("").to_string();
+        let server_version = init_resp["result"]["serverInfo"]["version"].as_str().unwrap_or("").to_string();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}))?;
+        stdin.flush()?;
+        let tools_resp = wait_id(&rx, 2)?;
+        let mut probe = finish_probe(server_name, server_version, extract_tools(&tools_resp), started);
+        if let Some((tool, args)) = &deep {
+            writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":tool,"arguments":args}}))?;
+            stdin.flush()?;
+            let (ok, detail) = match wait_id(&rx, 3) {
+                Ok(resp) => judge_deep_call(&resp),
+                Err(e) => (false, e.to_string()),
+            };
+            probe.deep = Some(DeepProbe { tool: tool.to_string(), ok, detail });
+        }
+        Ok(probe)
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+// ---------------------------------------------------------- HTTP probe
+//
+// Streamable-HTTP MCP servers (jadx --http, Ghidra/IDA bridges, ...)
+// answer POSTed JSON-RPC either as plain JSON or as an SSE stream of
+// `data:` lines, and may pin a session via the Mcp-Session-Id header.
+// Plain http:// only: these bridges are loopback tools; https would
+// need a TLS stack the kernel deliberately does not carry yet.
+
+struct HttpResponse {
+    status: u16,
+    session_id: Option<String>,
+    body: String,
+}
+
+fn parse_http_url(url: &str) -> Result<(String, u16, String)> {
+    let rest = url.strip_prefix("http://").ok_or_else(|| {
+        Error::Msg(format!("only http:// MCP endpoints can be probed (loopback bridges), got: {url}"))
+    })?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], rest[i..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| Error::Msg(format!("bad port in {url}")))?),
+        None => (authority.to_string(), 80),
+    };
+    if host.is_empty() {
+        return msg(format!("bad MCP url: {url}"));
+    }
+    Ok((host, port, path))
+}
+
+fn http_post_json(host: &str, port: u16, path: &str, session: Option<&str>,
+                  payload: &serde_json::Value, timeout: Duration) -> Result<HttpResponse> {
+    use std::io::Read;
+    use std::net::{TcpStream, ToSocketAddrs};
+    let addr = (host, port).to_socket_addrs()
+        .map_err(|e| Error::Msg(format!("resolve {host}:{port}: {e}")))?
+        .next()
+        .ok_or_else(|| Error::Msg(format!("resolve {host}:{port}: no address")))?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| Error::Msg(format!("connect {host}:{port}: {e}")))?;
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    let body = payload.to_string();
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2024-11-05\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(sid) = session {
+        req.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(&body);
+    stream.write_all(req.as_bytes())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)
+        .map_err(|e| Error::Msg(format!("read MCP http response: {e}")))?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, mut resp_body) = match text.split_once("\r\n\r\n") {
+        Some((h, b)) => (h.to_string(), b.to_string()),
+        None => return msg("malformed HTTP response from MCP endpoint"),
+    };
+    let status: u16 = head.lines().next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut session_id = None;
+    let mut chunked = false;
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            match k.trim().to_ascii_lowercase().as_str() {
+                "mcp-session-id" => session_id = Some(v.trim().to_string()),
+                "transfer-encoding" if v.to_ascii_lowercase().contains("chunked") => chunked = true,
+                _ => {}
+            }
+        }
+    }
+    if chunked {
+        resp_body = decode_chunked(&resp_body);
+    }
+    Ok(HttpResponse { status, session_id, body: resp_body })
+}
+
+fn decode_chunked(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    loop {
+        let Some(nl) = rest.find("\r\n") else { break };
+        let size = usize::from_str_radix(rest[..nl].trim(), 16).unwrap_or(0);
+        if size == 0 { break; }
+        let start = nl + 2;
+        let end = (start + size).min(rest.len());
+        out.push_str(&rest[start..end]);
+        rest = &rest[(end + 2).min(rest.len())..];
+    }
+    out
+}
+
+/// Find the JSON-RPC response with `id` in a plain-JSON or SSE body.
+fn find_rpc_response(body: &str, id: i64) -> Option<serde_json::Value> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+        if v["id"] == id { return Some(v); }
+    }
+    for line in body.lines() {
+        let data = line.trim().strip_prefix("data:").map(|d| d.trim()).unwrap_or("");
+        if data.is_empty() { continue; }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+            if v["id"] == id { return Some(v); }
+        }
+    }
+    None
+}
+
+/// Probe a streamable-HTTP MCP endpoint: `initialize` (capturing any
+/// session id), `notifications/initialized`, then `tools/list`.
+pub fn probe_http_mcp(url: &str, timeout: Duration) -> Result<ProbeResult> {
+    probe_http_mcp_deep(url, timeout, None)
+}
+
+pub fn probe_http_mcp_deep(url: &str, timeout: Duration,
+                           deep: Option<(&str, serde_json::Value)>) -> Result<ProbeResult> {
+    let (host, port, path) = parse_http_url(url)?;
+    let started = Instant::now();
+    let init = http_post_json(&host, port, &path, None, &init_request(), timeout)?;
+    if init.status >= 400 {
+        return msg(format!("MCP http initialize -> HTTP {}", init.status));
+    }
+    let init_resp = find_rpc_response(&init.body, 1)
+        .ok_or_else(|| Error::Msg("no initialize response from MCP endpoint".into()))?;
+    if let Some(err) = init_resp.get("error") {
+        return msg(format!("MCP error response: {err}"));
+    }
+    let server_name = init_resp["result"]["serverInfo"]["name"].as_str().unwrap_or("").to_string();
+    let server_version = init_resp["result"]["serverInfo"]["version"].as_str().unwrap_or("").to_string();
+    let session = init.session_id.as_deref();
+    let _ = http_post_json(&host, port, &path, session,
+        &serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}), timeout);
+    let tools = http_post_json(&host, port, &path, session,
+        &serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}), timeout)?;
+    if tools.status >= 400 {
+        return msg(format!("MCP http tools/list -> HTTP {}", tools.status));
+    }
+    let tools_resp = find_rpc_response(&tools.body, 2)
+        .ok_or_else(|| Error::Msg("no tools/list response from MCP endpoint".into()))?;
+    if let Some(err) = tools_resp.get("error") {
+        return msg(format!("MCP error response: {err}"));
+    }
+    let mut probe = finish_probe(server_name, server_version, extract_tools(&tools_resp), started);
+    if let Some((tool, args)) = &deep {
+        let call = http_post_json(&host, port, &path, session,
+            &serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":tool,"arguments":args}}), timeout);
+        let (ok, detail) = match call {
+            Ok(r) if r.status < 400 => match find_rpc_response(&r.body, 3) {
+                Some(resp) => judge_deep_call(&resp),
+                None => (false, "no tools/call response".into()),
+            },
+            Ok(r) => (false, format!("tools/call -> HTTP {}", r.status)),
+            Err(e) => (false, e.to_string()),
+        };
+        probe.deep = Some(DeepProbe { tool: tool.to_string(), ok, detail });
+    }
+    Ok(probe)
 }
 
 impl Store {
@@ -1022,15 +1217,21 @@ impl Store {
     /// A changed snapshot hash on re-probe means the server changed
     /// under us: status drops back to trial for re-review.
     pub fn probe_and_record(&self, mcp_id: i64, timeout: Duration) -> Result<ProbeResult> {
+        self.probe_and_record_deep(mcp_id, timeout, None)
+    }
+
+    pub fn probe_and_record_deep(&self, mcp_id: i64, timeout: Duration,
+                                 deep: Option<(&str, serde_json::Value)>) -> Result<ProbeResult> {
         let mcp = self
             .list_mcps()?
             .into_iter()
             .find(|m| m.id == mcp_id)
             .ok_or_else(|| Error::Msg(format!("mcp {mcp_id} not found")))?;
-        if mcp.transport != "stdio" {
-            return msg("only stdio probe is implemented in v0.1");
-        }
-        let probe = probe_stdio_mcp(&mcp.command, timeout)?;
+        let probe = match mcp.transport.as_str() {
+            "stdio" => probe_stdio_mcp_deep(&mcp.command, timeout, deep)?,
+            "http" => probe_http_mcp_deep(&mcp.command, timeout, deep)?,
+            other => return msg(format!("unknown transport {other}")),
+        };
         for (name, desc, _risk) in &probe.tools {
             self.upsert_tool(mcp_id, name, desc)?;
         }
@@ -1047,9 +1248,16 @@ impl Store {
                 "dropped to trial for re-review",
             );
         }
-        if mcp.status == Status::Trial && !probe.tools.is_empty() {
+        // Promotion gate: tools non-empty AND (no deep probe requested
+        // or deep call actually succeeded). A bridge whose host app is
+        // down stays trial, however pretty its tool list looks.
+        let deep_ok = probe.deep.as_ref().map(|d| d.ok).unwrap_or(true);
+        if mcp.status == Status::Trial && !probe.tools.is_empty() && deep_ok {
             self.set_mcp_status(mcp_id, Status::Active)?;
             self.audit(&mcp.name, "promoted", "probe ok -> active");
+        } else if mcp.status == Status::Trial && !deep_ok {
+            self.audit(&mcp.name, "deep_probe_failed",
+                &probe.deep.as_ref().map(|d| format!("{}: {}", d.tool, d.detail)).unwrap_or_default());
         }
         self.audit(
             &mcp.name,
@@ -1170,15 +1378,43 @@ impl Store {
                     .filter(|t| t.len() >= 2 && task_lower.contains(&t.to_lowercase()))
                     .count();
                 if trigger_hits > 0 {
-                    let bonus = (trigger_hits as f64 * 12.0).min(36.0);
+                    let bonus = (trigger_hits as f64 * 18.0).min(54.0);
                     score += bonus;
                     reasons.push(format!("触发词命中 {trigger_hits} +{bonus:.0}"));
+                }
+                // Tag specificity: a manual matching more of the
+                // awakened tags (安卓+逆向) beats a generic 逆向 manual;
+                // an MCP whose own tags match the task is preferred.
+                let skill_tag_hits = skill.tags.iter().filter(|t| matched_tags.contains(t)).count();
+                if skill_tag_hits > 1 {
+                    let bonus = (skill_tag_hits - 1) as f64 * 6.0;
+                    score += bonus;
+                    reasons.push(format!("手册标签特异性 {skill_tag_hits} +{bonus:.0}"));
+                }
+                let mcp_tag_hits = mcp.tags.iter()
+                    .filter(|t| matched_tags.contains(t) || task_lower.contains(&t.to_lowercase()))
+                    .count();
+                if mcp_tag_hits > 0 {
+                    let bonus = (mcp_tag_hits as f64 * 5.0).min(10.0);
+                    score += bonus;
+                    reasons.push(format!("MCP标签匹配 {mcp_tag_hits} +{bonus:.0}"));
+                }
+                // Task naming an MCP ("frida ...", "jadx ...") is a
+                // direct instruction: that MCP goes first.
+                let mcp_key = mcp.name.split_whitespace().next().unwrap_or("")
+                    .trim_matches(|c: char| !c.is_alphanumeric() && c != '-').to_lowercase();
+                if mcp_key.len() >= 3 && task_lower.contains(&mcp_key) {
+                    score += 20.0;
+                    reasons.push(format!("任务点名MCP {mcp_key} +20"));
                 }
                 score += (5.0 - mcp.avg_cost.min(5.0)) * 3.0; // cheaper is better
                 score += (5.0 - (mcp.queue_len as f64).min(5.0)) * 2.0; // shorter queue
                 if binding.map(|b| b.priority).unwrap_or(false) {
-                    score += 15.0;
-                    reasons.push("绑定优先标记 +15".into());
+                    // Priority binding amplifies a relevant manual; it
+                    // must not float an irrelevant one to the head.
+                    let bonus = if trigger_hits > 0 { 15.0 } else { 5.0 };
+                    score += bonus;
+                    reasons.push(format!("绑定优先标记 +{bonus:.0}"));
                 }
                 if skill.priority_tag {
                     score += 10.0;
@@ -1250,10 +1486,16 @@ impl Store {
             let mut head: Vec<Candidate> = Vec::new();
             let mut tail: Vec<Candidate> = Vec::new();
             let mut per_skill: BTreeMap<i64, usize> = BTreeMap::new();
+            let mut per_mcp: BTreeMap<i64, usize> = BTreeMap::new();
             for c in candidates.iter().filter(|c| c.tier == tier) {
-                let n = per_skill.entry(c.skill_id).or_insert(0);
-                if *n < 2 {
-                    *n += 1;
+                // Neither one manual nor one MCP may flood the head:
+                // a single active MCP bound to many generic manuals
+                // must not hide the specialist combination.
+                let ns = per_skill.entry(c.skill_id).or_insert(0);
+                let nm = per_mcp.entry(c.mcp_id).or_insert(0);
+                if *ns < 2 && *nm < 2 {
+                    *ns += 1;
+                    *nm += 1;
                     head.push(c.clone());
                 } else {
                     tail.push(c.clone());
@@ -1756,10 +1998,11 @@ impl Store {
             ("ReVa Ghidra MCP", "http", "http://localhost:8080/mcp/message", &["逆向", "反编译"], &[("decompile", "decompile with context fragments"), ("rename_symbol", "rename symbol (write)")]),
             ("ida-pro-mcp (mrexodia)", "http", "http://127.0.0.1:13337/mcp", &["逆向", "反编译", "调试"], &[("decompile", "decompile function"), ("disassemble", "disassemble"), ("xrefs", "cross references"), ("patch", "patch bytes (write)"), ("py_eval", "evaluate python in IDA (write)")]),
             ("IDA MCP (Hex-Rays official)", "http", "https://github.com/HexRaysSA/ida-mcp", &["逆向", "反编译"], &[("decompile", "decompile function")]),
-            ("jadx-ai-mcp", "http", "https://github.com/zinja-coder/jadx-ai-mcp", &["安卓", "逆向", "反编译"], &[("decompile_class", "decompile apk class to java"), ("rename", "rename symbol (write)"), ("xrefs", "cross references")]),
-            ("apktool-mcp-server", "stdio", "https://github.com/zinja-coder/apktool-mcp-server", &["安卓", "逆向"], &[("decode_apk", "decode apk resources and smali"), ("rebuild_apk", "rebuild apk (write)")]),
-            ("frida-mcp (dnakov)", "stdio", "https://github.com/dnakov/frida-mcp", &["安卓", "动态", "逆向"], &[("attach", "attach to process"), ("hook_function", "hook function at runtime (write)")]),
+            ("jadx-ai-mcp", "stdio", "uvx --from git+https://github.com/zinja-coder/jadx-mcp-server jadx_mcp_server", &["安卓", "逆向", "反编译"], &[("decompile_class", "decompile apk class to java"), ("rename", "rename symbol (write)"), ("xrefs", "cross references")]),
+            ("apktool-mcp-server", "stdio", "uv run --directory apktool-mcp-server apktool_mcp_server.py", &["安卓", "逆向"], &[("decode_apk", "decode apk resources and smali"), ("rebuild_apk", "rebuild apk (write)")]),
+            ("frida-mcp (dnakov)", "stdio", "frida-mcp", &["安卓", "动态", "逆向"], &[("attach", "attach to process"), ("hook_function", "hook function at runtime (write)")]),
             ("REA (morluto)", "stdio", "npx --yes rea-agents --mcp", &["逆向", "安卓", "协议"], &[("analyze_binary", "analyze binary/apk/electron"), ("inspect_behavior", "inspect app behavior")]),
+            ("radare2-mcp (r2mcp)", "stdio", "r2pm -r r2mcp", &["逆向", "反汇编"], &[("open_file", "open binary in radare2"), ("analyze", "analyze functions"), ("disassemble", "disassemble")]),
         ];
         let mut mcp_ids: Vec<i64> = Vec::new();
         for (name, transport, command, tags, tools) in mcps {
@@ -1784,7 +2027,7 @@ impl Store {
             ("原生授权与注册机", "授权,注册机,license,原生客户端", "逆向", "decompile,xrefs", "证据链识别算法（块长/密钥长/RTTI），定位校验分支与关键常量。", &[0, 2]),
             (".NET 逆向", "dotnet,.net,dnspy,混淆", "逆向", "decompile", "壳/混淆识别，字符串解密静态求值，等长 IL 补丁栈平衡。", &[7]),
             ("引擎资源逆向", "游戏,引擎,资源,容器", "逆向", "decompile", "引擎源码搭加载链对照反编译，魔数与头部字段识别。", &[0, 7]),
-            ("移动端数据层逆向", "安卓,sqlite,数据层,本地数据", "安卓,逆向", "decompile_class,hook_function", "代码层加固与数据层明文分层判断，双快照 diff，WAL 优先。", &[4, 6]),
+            ("移动端数据层逆向", "安卓,sqlite,数据层,本地数据,frida,动态", "安卓,逆向", "decompile_class,hook_function", "代码层加固与数据层明文分层判断，双快照 diff，WAL 优先。", &[6, 4]),
             ("协议逆向", "协议,抓包,私有协议,网络协议", "协议,逆向", "inspect_behavior", "先判是不是 HTTP，魔数分代际，首包身份字段，分片与 MSS。", &[7]),
             ("VMProtect 与反调试", "vmprotect,vmp,虚拟化保护,反调试", "逆向", "decompile,disassemble", "派发器/handler/虚拟栈结构，指令识别法，滚动解密。", &[2, 0]),
             ("WASM/JSVMP 还原", "wasm,jsvmp,js混淆", "逆向", "inspect_behavior", "探针注入 dump 常量，真机 instantiate 替代公式复现。", &[7]),
