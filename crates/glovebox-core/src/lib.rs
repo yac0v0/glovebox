@@ -12,7 +12,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -851,6 +851,12 @@ pub fn classify_tool_risk(name: &str, description: &str) -> &'static str {
         "write", "create", "update", "send", "post", "execute", "run", "patch", "upload",
         "submit", "report", "propose", "rename", "set", "add", "clear", "写入", "发送",
         "执行", "创建", "修改",
+        // Real ReVa tool names (2026-12-28 deep probe, 86 tools):
+        // import-file/apply-*/change-*/edit-script/parse-c-*/
+        // checkin-program/capture-*/diff-transfer-markup mutate the
+        // Ghidra project; their get-*/list-* siblings stay read.
+        "import", "apply", "change", "edit", "parse", "checkin", "capture", "transfer",
+        "cancel",
     ];
     const DESTRUCTIVE_DESC: &[&str] = &[
         "delete", "deletes", "remove", "removes", "drop", "destroy", "kill", "wipe",
@@ -860,9 +866,21 @@ pub fn classify_tool_risk(name: &str, description: &str) -> &'static str {
         "write", "writes", "create", "creates", "update", "updates", "rename", "renames",
         "patch", "patches", "upload", "execute", "send", "submit", "写入", "发送", "执行",
         "创建", "修改",
+        // ReVa analyze-program "persist the result", function-tags
+        // "Manage function tags": writes hiding behind neutral names.
+        "persist", "persists", "manage", "manages",
+    ];
+    // Read-verb prefix wins over write tokens later in the name or
+    // description: ReVa find-import-references / find-variable-
+    // accesses / get-undefined-function-candidates only look, they
+    // do not import/write/create. Destructive names still win.
+    const READ_PREFIX: &[&str] = &[
+        "get", "list", "find", "search", "validate", "resolve", "read",
     ];
     if has(&name_tokens, DESTRUCTIVE_NAME) {
         "destructive"
+    } else if name_tokens.first().map(|t| READ_PREFIX.contains(&t.as_str())).unwrap_or(false) {
+        "read"
     } else if has(&name_tokens, WRITE_NAME) {
         "write"
     } else if has(&desc_tokens, DESTRUCTIVE_DESC) {
@@ -2041,7 +2059,13 @@ impl Store {
         // (name, transport, command-or-repo, tags, tools[(name, desc)])
         let mcps: &[(&str, &str, &str, &[&str], &[(&str, &str)])] = &[
             ("GhidraMCP (LaurieWired)", "stdio", "uvx --from git+https://github.com/LaurieWired/GhidraMCP ghidra-mcp --ghidra-server http://127.0.0.1:8080/", &["逆向", "反编译"], &[("decompile_function", "decompile function to pseudo-C"), ("list_methods", "list methods"), ("list_strings", "list strings"), ("xrefs", "cross references"), ("rename_function", "rename function (write)")]),
-            ("ReVa Ghidra MCP", "http", "http://localhost:8080/mcp/message", &["逆向", "反编译"], &[("decompile", "decompile with context fragments"), ("rename_symbol", "rename symbol (write)")]),
+            // Headless stdio is the catalog default (deep-probed
+            // 2026-12-28, 86 tools): needs GHIDRA_INSTALL_DIR pointing
+            // at a Ghidra 12+ install with the matching ReVa extension
+            // installed, plus JDK 21. Assistant mode (Ghidra GUI open,
+            // http://localhost:8080/mcp/message) remains upstream's
+            // interactive alternative; see docs/probe-evidence-2026-12-28.md.
+            ("ReVa Ghidra MCP", "stdio", "uvx --from reverse-engineering-assistant mcp-reva", &["逆向", "反编译"], &[("get-decompilation", "decompile function with context fragments"), ("get-strings", "list strings in program"), ("import-file", "import binary into Ghidra project (write)"), ("rename-variables", "rename variables (write)")]),
             ("ida-pro-mcp (mrexodia)", "http", "http://127.0.0.1:13337/mcp", &["逆向", "反编译", "调试"], &[("decompile", "decompile function"), ("disassemble", "disassemble"), ("xrefs", "cross references"), ("patch", "patch bytes (write)"), ("py_eval", "evaluate python in IDA (write)")]),
             ("IDA MCP (Hex-Rays official)", "http", "https://github.com/HexRaysSA/ida-mcp", &["逆向", "反编译"], &[("decompile", "decompile function")]),
             ("jadx-ai-mcp", "stdio", "uvx --from git+https://github.com/zinja-coder/jadx-mcp-server jadx_mcp_server", &["安卓", "逆向", "反编译"], &[("decompile_class", "decompile apk class to java"), ("rename", "rename symbol (write)"), ("xrefs", "cross references")]),
@@ -2053,6 +2077,21 @@ impl Store {
         let mut mcp_ids: Vec<i64> = Vec::new();
         for (name, transport, command, tags, tools) in mcps {
             if let Some(existing) = self.list_mcps()?.into_iter().find(|m| m.name == *name) {
+                // Catalog-owned fields refresh on re-seed (e.g. ReVa
+                // moved http-assistant -> stdio-headless); status is
+                // the user's, except a changed endpoint must re-probe
+                // before it counts as active again.
+                if existing.transport != *transport || existing.command != *command {
+                    self.conn.execute(
+                        "UPDATE mcp_servers SET transport=?1, command=?2, tags=?3 WHERE id=?4",
+                        params![transport, command, tags.join(","), existing.id],
+                    )?;
+                    if existing.status == Status::Active {
+                        self.set_mcp_status(existing.id, Status::Trial)?;
+                        self.audit(name, "catalog_endpoint_changed",
+                            "dropped to trial for re-probe");
+                    }
+                }
                 mcp_ids.push(existing.id);
                 continue;
             }

@@ -158,6 +158,37 @@ fn tool_risk_classification() {
     );
     assert_eq!(classify_tool_risk("list_methods", "List methods"), "read");
     assert_eq!(classify_tool_risk("decompile_function", "Decompile"), "read");
+    // Real ReVa names (2026-12-28 deep probe): hyphenated writes
+    // must not slip through as read; get-*/list-* stay read even
+    // when descriptions mention writes.
+    for w in [
+        "import-file", "apply-data-type", "apply-structure", "change-processor",
+        "change-variable-datatypes", "edit-script", "parse-c-structure",
+        "parse-c-header", "checkin-program", "capture-reva-debug-info",
+        "diff-transfer-markup", "diff-apply-match", "analysis-cancel",
+        "rename-variables", "create-function", "run-script", "write-script",
+    ] {
+        assert_eq!(classify_tool_risk(w, ""), "write", "{w}");
+    }
+    for d in ["delete-structure", "diff-delete-session", "remove-comment", "remove-bookmark"] {
+        assert_eq!(classify_tool_risk(d, ""), "destructive", "{d}");
+    }
+    for r in [
+        "get-decompilation", "get-strings", "get-functions", "list-project-files",
+        "list-imports", "list-exports", "find-cross-references", "read-memory",
+        "validate-c-structure", "search-decompilation", "resolve-thunk",
+        // Read prefix beats write tokens in name/description.
+        "find-import-references", "find-variable-accesses",
+        "get-undefined-function-candidates",
+    ] {
+        assert_eq!(classify_tool_risk(r, "reads and writes; create-function"), "read", "{r}");
+    }
+    // Neutral names, mutating descriptions (real ReVa wording).
+    assert_eq!(
+        classify_tool_risk("analyze-program", "Run auto-analysis, then persist the result"),
+        "write"
+    );
+    assert_eq!(classify_tool_risk("function-tags", "Manage function tags"), "write");
 }
 
 #[test]
@@ -274,6 +305,11 @@ fn reverse_catalog_seeds_and_routes_with_confidence() {
         ])
         .unwrap();
     assert_eq!(report.top3_hits, 3, "misses: {:?}", report.misses);
+    // ReVa catalog default is headless stdio (deep-probed), not the
+    // GUI assistant-mode HTTP endpoint.
+    let reva = store.list_mcps().unwrap().into_iter().find(|m| m.name.contains("ReVa")).unwrap();
+    assert_eq!(reva.transport, "stdio");
+    assert!(reva.command.contains("mcp-reva"), "{}", reva.command);
     // Isolation policy derives from tool risk.
     let ida = store.list_mcps().unwrap().into_iter().find(|m| m.name.contains("ida-pro")).unwrap();
     assert_eq!(store.isolation_policy(ida.id).unwrap(), "checkpoint-writes");

@@ -113,3 +113,70 @@ complete_run/run_trajectory 已进工具表（共 10 个）；无 run_id 的 che
 - ReVa（需 Ghidra 12+，本机装的是插件匹配的 12.1.4，理论可探，未探不宣称）、
   IDA（需正版）仍 trial。jadx/Ghidra 转正状态在探针库 `tools-dl/probe.db`，
   GUI 关闭后桥即不可用——转正证明的是"宿主起来时真能调用"，不是常驻可用。
+
+## 第三轮（同日晚）：macOS CI 核验 + ReVa 深探针转正
+
+### macOS CI（GitHub 公开 API 核验，非推测）
+
+- 远程 main `77ea246` 的 CI run
+  [52327500219](https://github.com/yac0v0/glovebox/actions/runs/52327500219)
+  **completed / success，6/6 job 全绿**：
+  core+cli 与 tauri shell 各在 ubuntu / windows / **macos-latest** 成功
+  （macos core 15:45:58–15:47:16Z，macos tauri 15:45:58–15:49:06Z；
+  macos job 排队约 10 分钟才开跑，期间其余 4 job 已绿）。
+- 前两轮 run（52323900706 / 52323795561）是 Windows 修复前的失败，
+  其中 macos tauri 已 success、macos core 一轮 success 一轮 cancelled；
+  以最新 run 为准，macOS 全绿结论成立。
+
+### ReVa 装 / 连 / 深探针（自有样例，授权审计）
+
+- 上游 cyberkaida/reverse-engineering-assistant **v7.3.2**（Apache-2.0）：
+  下与本机 Ghidra 12.1.4 精确匹配的扩展包
+  `ghidra_12.1.4_PUBLIC_20261113_reverse-engineering-assistant.zip`，
+  sha256 `e71edcf5…594c3b3` 与 GitHub API asset digest 一致；
+  解压进 `Ghidra/Extensions/reverse-engineering-assistant`。
+  PyPI 启动器 `reverse-engineering-assistant==7.3.2`（`mcp-reva`）装进本地 venv。
+- 环境坑如实记：本机 apt 的 JDK 已不在（环境重置，apt update 又被
+  os-intent replay 占锁），改下 Adoptium Temurin **JDK** 21.0.13.1+2
+  tarball（sha256 `bb8a93f9…6222e` 与 Adoptium API 一致）放 `tools-dl/jdk21`；
+  先试的 JRE 被 PyGhidra 拒（`JAVA_HOME specifies unsupported java version`），
+  Ghidra 要完整 JDK 不是 JRE。
+- 手工 JSON-RPC 先行摸清工具面：headless stdio 起 ReVa
+  （随机端口 + API key、临时项目、stdout 带 INFO banner，探针抗 banner 正常），
+  initialize 报 `ReVa 7.3.2`，**86 工具**。真调用链（自有 `sample_elf`，
+  sha256 `faadcc65…f471`）：`import-file{analyzeAfterImport:true}` 成功导入+分析 →
+  `get-strings{programPath:/sample_elf, regexPattern:GB-SAMPLE}` 真返回
+  `GB-SAMPLE-2026` @0x00102004 → `get-decompilation{check_license}` 真返回
+  `strcmp(param_1, EXPECTED)` 反编译。参数名以 schema 为准
+  （`programPath` 不是 `program`，错参被上游校验拦下并报错，如实记）。
+- **Glovebox 本体深探针转正**：新鲜库 `seed-reverse` 后
+  `probe 2 --deep import-file '{"path":"…/sample_elf","analyzeAfterImport":true}' --timeout 180`
+  （env：`GHIDRA_INSTALL_DIR` 指向装了扩展的 Ghidra 12.1.4、`JAVA_HOME`=JDK21），
+  结果 ReVa 7.3.2、86 工具、latency 18622ms、deep ok
+  （filesImported=1, filesAnalyzed=1）→ **ReVa 转正 active**（探针库 `tools-dl/reva-probe.db`）。
+  转正证明的是"环境齐备时真能调用"；无 Ghidra/扩展/JDK 的机器上仍会探针失败留 trial。
+
+### 目录与风险分类（本轮代码改动）
+
+- 目录默认从 GUI assistant 模式 http://localhost:8080/mcp/message 改为
+  **headless stdio** `uvx --from reverse-engineering-assistant mcp-reva`
+  （自动化可探针、可复现；assistant 模式仍是上游交互备选，README 有述）。
+  前提写进目录注释：`GHIDRA_INSTALL_DIR` + 匹配版本扩展 + JDK 21。
+- `seed-reverse` 重跑现在刷新目录 MCP 的 transport/command/tags
+  （状态保留；端点变了的 active 降回 trial 待重探），旧库的 ReVa http 条目能自动迁移。
+- 真实 86 工具表抓到风险分类三类误判并已修+回归测试：
+  写动词缺失（import/apply/change/edit/parse/checkin/capture/transfer/cancel）、
+  中性名藏写（analyze-program "persist"、function-tags "Manage"）、
+  只读前缀被误伤（find-import-references/find-variable-accesses/
+  get-undefined-function-candidates）。修后分类 read 53 / write 29 / destructive 4
+  （delete-structure、diff-delete-session、remove-comment、remove-bookmark）；
+  diff-strings/diff-status 仍保守分 write（描述带 added/transfer），隔离策略不受影响。
+- cargo test 全仓绿（core 17 + cli 1），顺手清掉 lib 里一个既有 unused-import warning。
+
+### 仍未做
+
+- IDA（需正版）仍 trial。ReVa assistant（GUI）模式未探——headless 已转正，
+  GUI 模式与 GhidraMCP 共用 8080 的冲突未测，不宣称。
+- ReVa 的 scripting 工具组（run-script/write-script）默认开启，
+  等于在 Ghidra 进程里执行 Python；隔离策略按 write 检查点处理，
+  更细的工具组开关（`--disable-tool-group scripting`）未进目录命令，留作后续。
