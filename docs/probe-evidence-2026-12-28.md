@@ -25,7 +25,7 @@
 | REA (morluto) | rea 7.2.0，288 工具 | `audit_release_exposure` 真审计自有 ELF，sha256 与本地一致，识别 elf | **active 转正** |
 | jadx-ai-mcp 桥 | 34 工具 | `get_all_classes` 报 Cannot connect to JADX plugin at 127.0.0.1:8650（GUI+插件未起） | trial，未转正（深探针拦下） |
 | GhidraMCP 桥 | ghidra-mcp，30 工具 | `list_methods` 报 BACKEND_UNAVAILABLE 127.0.0.1:8080（Ghidra 未起） | trial，未转正（深探针拦下） |
-| apktool-mcp-server | 16 工具（绕过上游写错的 logging/argparse 依赖直跑） | `health_check` 返回 apktool_available=false（当时 apktool 未装） | trial |
+| apktool-mcp-server | 16 工具（绕过上游写错的 logging/argparse 依赖直跑） | apktool 2.7.0 装好后 `health_check` 返回 apktool_available=true, version 2.7.0-dirty | trial（目录命令待上游修依赖） |
 | ReVa / IDA 官方 / ida-pro-mcp / r2mcp | 未探针（无 Ghidra 本体/正版 IDA/r2 6.2.6） | — | trial，不宣称可用 |
 
 目录新增 radare2-mcp (r2mcp) 为第 9 个（官方项目，stdio/HTTP 双模，需 radare2 ≥6.2.6）。
@@ -50,5 +50,7 @@ complete_run/run_trajectory 已进工具表（共 10 个）；无 run_id 的 che
 
 - jadx-GUI + 插件、Ghidra 本体：release CDN 出口不通，未装；桥深探针已证明拦得住假转正。
 - IDA 需正版，未探针。r2mcp 需 radare2 6.2.6（apt 是 5.5.0），未装。
-- apktool 本体与 radare2 apt 安装进行中，结果以续报为准。
+- apktool 2.7.0 + radare2 5.5.0 已 apt 装好并真跑：自有最小 APK 经 apktool build→decode 往返，
+  smali 里硬编码字符串明文可见；r2 分析自有 ELF 定位 main/check_license 与 .rodata 明文串。
+  r2mcp 仍需 radare2 ≥6.2.6，未装不宣称。
 - cargo test 全仓 16/16（core 15 + cli 1）。
