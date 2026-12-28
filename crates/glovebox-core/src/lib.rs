@@ -1047,6 +1047,10 @@ impl Store {
                 "dropped to trial for re-review",
             );
         }
+        if mcp.status == Status::Trial && !probe.tools.is_empty() {
+            self.set_mcp_status(mcp_id, Status::Active)?;
+            self.audit(&mcp.name, "promoted", "probe ok -> active");
+        }
         self.audit(
             &mcp.name,
             "probed",
@@ -1184,9 +1188,16 @@ impl Store {
                     score += 8.0;
                     reasons.push("MCP 优先标签 +8".into());
                 }
-                if skill.status == Status::Trial || mcp.status == Status::Trial {
+                if mcp.status == Status::Trial {
+                    score -= 25.0;
+                    reasons.push("MCP未探针转正 -25".into());
+                } else if mcp.status == Status::Active {
+                    score += 10.0;
+                    reasons.push("MCP已探针转正 +10".into());
+                }
+                if skill.status == Status::Trial {
                     score -= 5.0;
-                    reasons.push("试用期 -5".into());
+                    reasons.push("手册试用期 -5".into());
                 }
                 // Diversity exploration bonus: under-tried combinations
                 // get a decaying bonus so one early winner cannot starve
@@ -1748,7 +1759,7 @@ impl Store {
             ("jadx-ai-mcp", "http", "https://github.com/zinja-coder/jadx-ai-mcp", &["安卓", "逆向", "反编译"], &[("decompile_class", "decompile apk class to java"), ("rename", "rename symbol (write)"), ("xrefs", "cross references")]),
             ("apktool-mcp-server", "stdio", "https://github.com/zinja-coder/apktool-mcp-server", &["安卓", "逆向"], &[("decode_apk", "decode apk resources and smali"), ("rebuild_apk", "rebuild apk (write)")]),
             ("frida-mcp (dnakov)", "stdio", "https://github.com/dnakov/frida-mcp", &["安卓", "动态", "逆向"], &[("attach", "attach to process"), ("hook_function", "hook function at runtime (write)")]),
-            ("REA (morluto)", "stdio", "npx rea-agents setup", &["逆向", "安卓", "协议"], &[("analyze_binary", "analyze binary/apk/electron"), ("inspect_behavior", "inspect app behavior")]),
+            ("REA (morluto)", "stdio", "npx --yes rea-agents --mcp", &["逆向", "安卓", "协议"], &[("analyze_binary", "analyze binary/apk/electron"), ("inspect_behavior", "inspect app behavior")]),
         ];
         let mut mcp_ids: Vec<i64> = Vec::new();
         for (name, transport, command, tags, tools) in mcps {
