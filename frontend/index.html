@@ -7,11 +7,15 @@
 <style>
   :root{--bg:#0e1116;--panel:#161b22;--line:#262d38;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
   *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
-  header{display:flex;align-items:center;gap:16px;padding:14px 20px;border-bottom:1px solid var(--line)}
+  header{display:flex;align-items:center;gap:16px;padding:14px 20px;border-bottom:1px solid var(--line);flex-wrap:wrap}
   header h1{font-size:17px;margin:0} header .sub{color:var(--muted);font-size:12px}
+  .source{font-size:12px;border:1px solid var(--line);border-radius:999px;padding:2px 10px;color:var(--muted)}
+  .source.live{color:var(--ok);border-color:var(--ok)} .source.sample{color:var(--warn);border-color:var(--warn)}
   .mode{margin-left:auto;display:flex;border:1px solid var(--line);border-radius:999px;overflow:hidden}
   .mode button{background:none;border:0;color:var(--muted);padding:6px 14px;cursor:pointer;font-size:13px}
   .mode button.on{background:var(--accent);color:#fff}
+  #banner{display:none;margin:12px 20px 0;padding:10px 14px;border:1px solid var(--warn);border-radius:10px;color:var(--warn);max-width:1240px}
+  @media(min-width:1320px){#banner{margin-left:auto;margin-right:auto}}
   main{display:grid;grid-template-columns:1.2fr .8fr;gap:16px;padding:16px 20px;max-width:1280px;margin:0 auto}
   @media(max-width:860px){main{grid-template-columns:1fr}}
   section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
@@ -30,28 +34,37 @@
   .tag{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:0 8px;margin:4px 4px 0 0;font-size:12px;color:var(--muted)}
   .tag.pri{color:var(--warn);border-color:var(--warn)}
   .row{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px dashed var(--line)}
-  .row:first-of-type{border-top:0}.grow{flex:1}.muted{color:var(--muted);font-size:12px}
+  .row:first-of-type{border-top:0}.grow{flex:1;min-width:0}.muted{color:var(--muted);font-size:12px}
   button.act{background:var(--accent);border:0;color:#fff;border-radius:8px;padding:6px 14px;cursor:pointer}
   button.ghost{background:none;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:6px 14px;cursor:pointer}
-  .badge{font-size:12px;border-radius:999px;padding:0 8px;border:1px solid var(--line);color:var(--muted)}
-  .badge.trial{color:var(--warn);border-color:var(--warn)} .badge.active{color:var(--ok);border-color:var(--ok)}
-  input[type=search]{width:100%;background:#0d1117;border:1px solid var(--line);border-radius:8px;color:var(--text);padding:8px 10px;margin-bottom:10px}
+  button:disabled{opacity:.5;cursor:default}
+  .badge{font-size:12px;border-radius:999px;padding:0 8px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+  .badge.trial,.badge.pending_review,.badge.checked{color:var(--warn);border-color:var(--warn)}
+  .badge.active{color:var(--ok);border-color:var(--ok)}
+  .badge.rejected,.badge.disabled{color:var(--bad);border-color:var(--bad)}
+  input[type=search],input[type=text]{width:100%;background:#0d1117;border:1px solid var(--line);border-radius:8px;color:var(--text);padding:8px 10px;margin-bottom:10px}
+  .route-form{display:flex;gap:8px;align-items:flex-start}
+  .route-form input{flex:1;margin-bottom:0}
+  details{margin-top:10px} summary{cursor:pointer;color:var(--muted);font-size:12px}
+  .err{color:var(--bad)}
 </style>
 </head>
 <body>
 <header>
   <div><h1>🧤 Glovebox</h1><div class="sub">无尘车间的玻璃 · AI 干活，你观察与选择</div></div>
+  <span class="source" id="source">检测数据源…</span>
   <div class="mode" id="mode">
     <button data-mode="auto" class="on">🤖 AI 自主</button>
     <button data-mode="user">✋ 用户选择</button>
   </div>
 </header>
+<div id="banner" role="alert"></div>
 <main>
   <div style="display:grid;gap:16px;align-content:start">
     <section>
       <h2>执行视图 · 玻璃</h2>
       <div class="glass">
-        <div class="muted">任务：逆向 SampleApp.exe 找授权校验逻辑（DSH · DeepSeek）</div>
+        <div class="muted" id="glass-task">任务：—</div>
         <div class="chain" id="chain" style="margin-top:12px"></div>
         <ul class="timeline" id="timeline"></ul>
       </div>
@@ -62,120 +75,381 @@
       <div id="mcp-detail" style="margin-top:14px"></div>
       <h2 style="margin-top:18px">Skill 库 · 勾选添加绑定到当前 MCP</h2>
       <input type="search" id="skill-search" placeholder="搜索手册 / 标签 / 触发词">
+      <div class="muted" id="skill-count" style="margin-bottom:6px"></div>
       <div id="skills"></div>
-      <div style="margin-top:12px"><button class="act" id="bind-btn">添加选中手册</button> <span class="muted" id="bind-msg"></span></div>
+      <div style="margin-top:10px"><button class="ghost" id="skill-more" style="display:none">显示更多</button></div>
+      <div style="margin-top:12px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+        <button class="act" id="bind-btn">添加选中手册</button>
+        <label class="muted"><input type="checkbox" id="bind-priority"> 设为 ① 优先</label>
+        <span class="muted" id="bind-msg"></span>
+      </div>
     </section>
   </div>
   <div style="display:grid;gap:16px;align-content:start">
     <section>
       <h2>路由 · 三梯队</h2>
+      <div class="route-form">
+        <input type="text" id="route-task" placeholder="输入任务，如：逆向授权校验逻辑" value="逆向授权校验逻辑">
+        <button class="act" id="route-btn">路由</button>
+      </div>
+      <div class="muted" id="route-msg" style="margin:8px 0"></div>
       <div id="route"></div>
-      <p class="muted">① 已绑定优先 → ② 同标签自动匹配 → ③ 相邻标签探路。同一本手册可在多个 MCP 内同时优先。</p>
+      <div id="route-dropped"></div>
+      <p class="muted">① 已绑定优先 → ② 同标签自动匹配 → ③ 相邻标签探路 → ④ 通用兜底。同一本手册可在多个 MCP 内同时优先。</p>
     </section>
     <section>
       <h2>审核箱</h2>
       <div id="audit"></div>
+      <div class="muted" id="audit-msg"></div>
       <p class="muted">AI 只能提议，批准键只在你手里。经验入库永远由你确认。</p>
     </section>
   </div>
 </main>
 <script>
-// Sample data mirrors `glovebox seed`. In the Tauri shell this page calls
-// the Rust core through Tauri commands; in a plain browser it renders the
-// sample library so the workbench can be previewed anywhere.
-const DB = {
+"use strict";
+// Data source: inside the Tauri shell this page calls the Rust core via
+// window.__TAURI__.core.invoke (list_library / route_task / bind_skill /
+// unbind_skill / approve_proposal / reject_proposal) and renders the real
+// registry. In a plain browser there is no invoke, so it falls back to the
+// sample library below and labels itself as sample data. The sample uses
+// the exact core field names (McpServer/Skill/Binding/Proposal) so both
+// paths share one renderer. Tauri maps Rust snake_case command params to
+// camelCase JS keys (mcp_id -> mcpId).
+const SAMPLE = {
   mcps: [
-    {id:1,name:"REA MCP",status:"active",tags:["逆向"],pri:true,tools:["decompile","xrefs","rename_symbol"]},
-    {id:2,name:"Ghidra MCP",status:"active",tags:["逆向"],pri:false,tools:["analyze_binary","list_functions"]},
-    {id:3,name:"Frida MCP",status:"trial",tags:["逆向","安卓"],pri:false,tools:["attach_process","hook_function"]},
-    {id:4,name:"Jadx MCP",status:"trial",tags:["安卓","逆向"],pri:false,tools:["decompile_apk"]},
+    {id:1,name:"REA MCP",transport:"stdio",version:"",status:"active",tags:["逆向"],priority_tag:true,success_rate:0,queue_len:0,tools:[{name:"decompile",risk:"read"},{name:"xrefs",risk:"read"},{name:"rename_symbol",risk:"write"}]},
+    {id:2,name:"Ghidra MCP",transport:"stdio",version:"",status:"active",tags:["逆向"],priority_tag:false,success_rate:0,queue_len:0,tools:[{name:"analyze_binary",risk:"read"},{name:"list_functions",risk:"read"}]},
+    {id:3,name:"Frida MCP",transport:"stdio",version:"",status:"trial",tags:["逆向","安卓"],priority_tag:false,success_rate:0,queue_len:0,tools:[{name:"attach_process",risk:"write"},{name:"hook_function",risk:"write"}]},
+    {id:4,name:"Jadx MCP",transport:"stdio",version:"",status:"trial",tags:["安卓","逆向"],priority_tag:false,success_rate:0,queue_len:0,tools:[{name:"decompile_apk",risk:"read"}]},
   ],
   skills: [
-    {id:1,name:"授权校验逆向",tags:["逆向"],triggers:["逆向","授权校验"]},
-    {id:2,name:"加壳入口分析",tags:["逆向"],triggers:["加壳","脱壳"]},
-    {id:3,name:"渗透探路：授权面侦察",tags:["渗透"],triggers:["渗透","探路"]},
-    {id:4,name:"安卓动态调试",tags:["安卓"],triggers:["frida","hook"]},
-    {id:5,name:"通用问题拆解",tags:["通用"],triggers:["拆解"]},
+    {id:1,name:"授权校验逆向",version:"1",status:"active",tags:["逆向"],triggers:["逆向","授权校验"],anti_triggers:[],priority_tag:true,source:"builtin"},
+    {id:2,name:"加壳入口分析",version:"1",status:"active",tags:["逆向"],triggers:["加壳","脱壳"],anti_triggers:[],priority_tag:false,source:"builtin"},
+    {id:3,name:"渗透探路：授权面侦察",version:"1",status:"trial",tags:["渗透"],triggers:["渗透","探路"],anti_triggers:[],priority_tag:false,source:"builtin"},
+    {id:4,name:"安卓动态调试",version:"1",status:"trial",tags:["安卓"],triggers:["frida","hook"],anti_triggers:[],priority_tag:false,source:"builtin"},
+    {id:5,name:"通用问题拆解",version:"1",status:"active",tags:["通用"],triggers:["拆解"],anti_triggers:[],priority_tag:false,source:"builtin"},
   ],
-  bindings: [ {mcp:1,skill:1,pri:true},{mcp:2,skill:1,pri:true},{mcp:1,skill:2,pri:false},{mcp:3,skill:4,pri:true},{mcp:4,skill:4,pri:false} ],
-  proposals: [ {id:1,title:"AI 提议添加 Jadx MCP",reason:"任务需要 APK 反编译，现有工具链缺口"} ],
+  bindings: [
+    {mcp_id:1,skill_id:1,priority:true,runs:5,successes:4},
+    {mcp_id:2,skill_id:1,priority:true,runs:2,successes:2},
+    {mcp_id:1,skill_id:2,priority:false,runs:0,successes:0},
+    {mcp_id:3,skill_id:4,priority:true,runs:0,successes:0},
+    {mcp_id:4,skill_id:4,priority:false,runs:0,successes:0},
+  ],
+  proposals: [ {id:1,kind:"add_mcp",title:"AI 提议添加 Jadx MCP",reason:"任务需要 APK 反编译，现有工具链缺口",status:"pending"} ],
 };
-let selMcp = 1, mode = "auto";
-const $ = id => document.getElementById(id);
-const esc = s => s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 
-function renderChain(){
+const invoke = (() => {
+  if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === "function")
+    return (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+  // Tauri 2 without withGlobalTauri still exposes the internals bridge.
+  if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === "function")
+    return (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
+  return null;
+})();
+
+let DB = structuredClone(SAMPLE);
+let live = false;               // true once list_library returned real data
+let selMcp = null, mode = "auto";
+let lastRoute = null;
+const SKILL_PAGE = 50;          // render cap: 101+ manuals must not jank
+let skillLimit = SKILL_PAGE;
+const checkedSkills = new Set(); // survives search re-renders / paging
+let skillIndex = [];             // precomputed lowercase search text per skill
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const STATUS_LABEL = {draft:"草稿",checked:"已检查",pending_review:"待审核",trial:"试用",active:"正式",rejected:"已拒绝",disabled:"已禁用"};
+const TIER_LABEL = {1:"① 已绑定",2:"② 同标签",3:"③ 探路",4:"④ 通用"};
+const pct = x => Math.round((Number(x) || 0) * 100) + "%";
+
+function banner(msg) {
+  const b = $("banner");
+  b.textContent = msg || "";
+  b.style.display = msg ? "block" : "none";
+}
+function setSource() {
+  const s = $("source");
+  s.textContent = live ? "● 真数据 · Tauri / glovebox-core" : "○ 样本数据 · 浏览器预览（非真数据）";
+  s.className = "source " + (live ? "live" : "sample");
+}
+function rebuildIndex() {
+  // Search text only: never index/render skill bodies (the big field).
+  skillIndex = DB.skills.map(s => [s.name, (s.tags||[]).join(" "), (s.triggers||[]).join(" "),
+    s.source || "", s.status || ""].join(" ").toLowerCase());
+}
+function applyLibrary(data) {
+  DB = { mcps: data.mcps || [], skills: data.skills || [],
+         bindings: data.bindings || [], proposals: data.proposals || [] };
+  if (!DB.mcps.some(m => m.id === selMcp)) selMcp = DB.mcps.length ? DB.mcps[0].id : null;
+  checkedSkills.clear();
+  rebuildIndex();
+  renderAll();
+}
+async function refresh() {
+  if (!invoke) { setSource(); return; }
+  const data = await invoke("list_library");
+  live = true;
+  setSource();
+  applyLibrary(data);
+}
+function renderAll() { renderChain(); renderMcps(); renderSkills(); renderRoute(); renderAudit(); }
+
+// ------------------------------------------------------------------ glass
+function renderChain() {
+  const r = lastRoute;
+  $("glass-task").textContent = "任务：" + (r ? r.task : "在右侧输入任务并路由，这里显示选中的组合")
+    + (live ? "" : "（样本）");
+  if (!r || !r.candidates.length) {
+    $("chain").innerHTML = `<div class="node"><b>Glovebox 路由</b><span>${r ? "无候选组合" : "等待任务"}</span></div>`;
+    $("timeline").innerHTML = r
+      ? `<li><b>无候选</b> ${r.dropped.length} 个组合被排除，见路由面板的排除原因</li>` : "";
+    return;
+  }
+  const top = r.candidates[0], next = r.candidates[1];
   const steps = [
-    ["DeepSeek","DSH 下任务","live"],["Glovebox MCP","路由 · 已绑定优先","live"],
-    ["REA MCP","《授权校验逆向》","live"],["加壳入口","Skill 失效","fail"],
-    ["渗透 Skill","相邻标签探路","live"],["授权面侦察","摸到本地 IPC 入口","live"]];
-  $("chain").innerHTML = steps.map(([a,b,c],i)=>
-    `${i?'<span class="arrow">→</span>':''}<div class="node ${c}"><b>${a}</b><span>${b}</span></div>`).join("");
-  $("timeline").innerHTML = [
-    "<b>路由</b> ① 已绑定组合 REA ×《授权校验逆向》优先执行",
-    "<b>卡住</b> 加壳入口挡住静态分析，检查点未过",
-    mode==="auto" ? "<b>自主换路</b> AI 切渗透 Skill 探路并说明理由" : "<b>等待选择</b> 换 Skill / 换 MCP / 暂停上报，由你拍板",
-    "<b>证据</b> 本地 IPC 授权入口已定位，经验草稿待审核入库",
-  ].map(t=>`<li>${t}</li>`).join("");
-}
-function renderMcps(){
-  $("mcps").innerHTML = DB.mcps.map(m=>`
-    <div class="card ${m.id===selMcp?'sel':''}" data-mcp="${m.id}">
-      <b>${esc(m.name)}</b><span class="badge ${m.status}">${m.status==="active"?"正式":"试用"}</span>
-      <div>${m.tags.map(t=>`<span class="tag">${t}</span>`).join("")}${m.pri?'<span class="tag pri">★ 优先</span>':''}</div>
-    </div>`).join("");
-  document.querySelectorAll("[data-mcp]").forEach(el=>el.onclick=()=>{selMcp=+el.dataset.mcp;renderMcps();renderSkills();});
-  const m = DB.mcps.find(x=>x.id===selMcp);
-  const bound = DB.bindings.filter(b=>b.mcp===selMcp);
-  $("mcp-detail").innerHTML = `<b>${esc(m.name)}</b> <span class="muted">工具：${m.tools.join(" · ")}</span>` +
-    bound.map(b=>{const s=DB.skills.find(x=>x.id===b.skill);
-      return `<div class="row"><span class="grow">📖 ${esc(s.name)} ${b.pri?'<span class="tag pri">① 优先</span>':''}</span>
-      <button class="ghost" data-unbind="${b.skill}">移除</button></div>`}).join("");
-  document.querySelectorAll("[data-unbind]").forEach(el=>el.onclick=()=>{
-    DB.bindings = DB.bindings.filter(b=>!(b.mcp===selMcp && b.skill===+el.dataset.unbind));
-    renderMcps(); renderSkills(); renderRoute();
-  });
-}
-function renderSkills(){
-  const q = $("skill-search").value.trim().toLowerCase();
-  $("skills").innerHTML = DB.skills
-    .filter(s=>!q || (s.name+s.tags.join()+s.triggers.join()).toLowerCase().includes(q))
-    .map(s=>{const bound = DB.bindings.some(b=>b.mcp===selMcp && b.skill===s.id);
-      return `<label class="row"><input type="checkbox" value="${s.id}" ${bound?"disabled":""}>
-      <span class="grow">📖 ${esc(s.name)} ${s.tags.map(t=>`<span class="tag">${t}</span>`).join("")}</span>
-      <span class="muted">${bound?"已绑定到此 MCP":"触发："+s.triggers.join("/")}</span></label>`}).join("");
-}
-function renderRoute(){
-  const rows = [
-    ["① 已绑定","REA ×《授权校验逆向》","组合成功率 80% · 优先标记"],
-    ["① 已绑定","Ghidra ×《授权校验逆向》","同一手册多 MCP 优先 · 组合成功率 100%"],
-    ["② 同标签","Frida ×《加壳入口分析》","标签匹配自动配"],
-    ["③ 探路","REA ×《渗透探路：授权面侦察》","逆向失败后相邻标签开路"],
+    ["任务", r.matched_tags.length ? "命中标签：" + r.matched_tags.join(" / ") : "未命中标签", "live"],
+    ["Glovebox 路由", `${r.candidates.length} 个候选 · 排除 ${r.dropped.length}`, "live"],
+    [top.mcp_name, `《${top.skill_name}》${TIER_LABEL[top.tier] || ""}`, "live"],
   ];
-  $("route").innerHTML = rows.map(([a,b,c])=>`<div class="row"><span class="badge">${a}</span><span class="grow">${b}</span><span class="muted">${c}</span></div>`).join("");
+  if (next) steps.push(["备选换路", `${next.mcp_name} ×《${next.skill_name}》`, ""]);
+  $("chain").innerHTML = steps.map(([a,b,c],i) =>
+    `${i ? '<span class="arrow">→</span>' : ''}<div class="node ${c}"><b>${esc(a)}</b><span>${esc(b)}</span></div>`).join("");
+  $("timeline").innerHTML = [
+    `<b>首选</b> ${esc(top.mcp_name)} ×《${esc(top.skill_name)}》· 组合成功率 ${pct(top.combo_success_rate)} · 置信 ${pct(top.confidence)}`,
+    top.reasons && top.reasons.length ? `<b>理由</b> ${esc(top.reasons.join("；"))}` : "",
+    mode === "auto" ? "<b>自主换路</b> 首选失效时 AI 按候选顺序换路并说明理由"
+                    : "<b>等待选择</b> 换 Skill / 换 MCP / 暂停上报，由你拍板",
+    r.top_manual_budget_tokens != null
+      ? `<b>预算</b> 首选手册加载约 ${r.top_manual_budget_tokens} tokens` : "",
+  ].filter(Boolean).map(t => `<li>${t}</li>`).join("");
 }
-function renderAudit(){
-  $("audit").innerHTML = DB.proposals.length ? DB.proposals.map(p=>`
-    <div class="row"><span class="grow"><b>${esc(p.title)}</b><br><span class="muted">${esc(p.reason)}</span></span>
+
+// --------------------------------------------------------------- MCP 库
+function toolLabel(t) {
+  if (typeof t === "string") return t;
+  return t.name + (t.risk && t.risk !== "read" ? `（${t.risk}）` : "");
+}
+function renderMcps() {
+  $("mcps").innerHTML = DB.mcps.length ? DB.mcps.map(m => `
+    <div class="card ${m.id === selMcp ? 'sel' : ''}" data-mcp="${m.id}">
+      <b>${esc(m.name)}</b><span class="badge ${esc(m.status)}">${esc(STATUS_LABEL[m.status] || m.status)}</span>
+      <div>${(m.tags||[]).map(t => `<span class="tag">${esc(t)}</span>`).join("")}${m.priority_tag ? '<span class="tag pri">★ 优先</span>' : ''}</div>
+      <div class="muted">${(m.tools||[]).length} 个工具${m.queue_len ? ` · 队列 ${m.queue_len}` : ""}</div>
+    </div>`).join("") : '<p class="muted">MCP 库是空的。</p>';
+  document.querySelectorAll("[data-mcp]").forEach(el => el.onclick = () => {
+    selMcp = +el.dataset.mcp; checkedSkills.clear(); renderMcps(); renderSkills();
+  });
+  const m = DB.mcps.find(x => x.id === selMcp);
+  if (!m) { $("mcp-detail").innerHTML = ""; return; }
+  const bound = DB.bindings.filter(b => b.mcp_id === selMcp);
+  const meta = [m.transport, m.version && "v" + m.version,
+    m.success_rate ? "成功率 " + pct(m.success_rate) : ""].filter(Boolean).join(" · ");
+  $("mcp-detail").innerHTML =
+    `<b>${esc(m.name)}</b> <span class="muted">${esc(meta)}</span><br>` +
+    `<span class="muted">工具：${(m.tools||[]).length ? m.tools.map(t => esc(toolLabel(t))).join(" · ") : "（未探针 / 无工具记录）"}</span>` +
+    (bound.length ? bound.map(b => {
+      const s = DB.skills.find(x => x.id === b.skill_id);
+      const rate = b.runs ? ` · 组合 ${b.successes}/${b.runs}（${pct(b.successes / b.runs)}）` : " · 未运行";
+      return `<div class="row"><span class="grow">📖 ${esc(s ? s.name : "#" + b.skill_id)} ${b.priority ? '<span class="tag pri">① 优先</span>' : ''}<span class="muted">${rate}</span></span>
+      <button class="ghost" data-unbind="${b.skill_id}">移除</button></div>`;
+    }).join("") : '<p class="muted">尚未绑定手册，在下方勾选添加。</p>');
+  document.querySelectorAll("[data-unbind]").forEach(el => el.onclick = () => unbind(+el.dataset.unbind, el));
+}
+async function unbind(skillId, btn) {
+  btn.disabled = true;
+  try {
+    if (live) { await invoke("unbind_skill", {mcpId: selMcp, skillId}); await refresh(); }
+    else {
+      DB.bindings = DB.bindings.filter(b => !(b.mcp_id === selMcp && b.skill_id === skillId));
+      renderMcps(); renderSkills();
+    }
+    $("bind-msg").textContent = "已移除绑定" + (live ? "" : "（样本）");
+  } catch (e) {
+    btn.disabled = false;
+    $("bind-msg").innerHTML = `<span class="err">解绑失败：${esc(e)}</span>`;
+  }
+}
+
+// ------------------------------------------------------------- Skill 库
+function renderSkills() {
+  const q = $("skill-search").value.trim().toLowerCase();
+  const boundIds = new Set(DB.bindings.filter(b => b.mcp_id === selMcp).map(b => b.skill_id));
+  const hits = [];
+  for (let i = 0; i < DB.skills.length; i++)
+    if (!q || skillIndex[i].includes(q)) hits.push(DB.skills[i]);
+  const shown = hits.slice(0, skillLimit);
+  $("skill-count").textContent =
+    `共 ${DB.skills.length} 本手册${q ? ` · 命中 ${hits.length}` : ""} · 显示 ${shown.length}` +
+    (hits.length > shown.length ? "（限量渲染，搜索可缩小范围）" : "") +
+    (checkedSkills.size ? ` · 已勾选 ${checkedSkills.size}` : "");
+  $("skills").innerHTML = shown.length ? shown.map(s => {
+    const bound = boundIds.has(s.id);
+    const tags = (s.tags||[]).slice(0, 4).map(t => `<span class="tag">${esc(t)}</span>`).join("")
+      + ((s.tags||[]).length > 4 ? '<span class="tag">…</span>' : "");
+    return `<label class="row"><input type="checkbox" value="${s.id}" ${bound ? "disabled" : ""}
+        ${checkedSkills.has(s.id) ? "checked" : ""}>
+      <span class="grow">📖 ${esc(s.name)} ${tags}</span>
+      <span class="muted">${bound ? "已绑定到此 MCP"
+        : esc(STATUS_LABEL[s.status] || s.status || "") + ((s.triggers||[]).length ? " · 触发：" + esc(s.triggers.slice(0,3).join("/")) : "")}</span></label>`;
+  }).join("") : '<p class="muted">没有命中的手册。</p>';
+  $("skills").querySelectorAll("input[type=checkbox]").forEach(cb => cb.onchange = () => {
+    cb.checked ? checkedSkills.add(+cb.value) : checkedSkills.delete(+cb.value);
+    renderSkillsCountOnly();
+  });
+  $("skill-more").style.display = hits.length > shown.length ? "" : "none";
+}
+function renderSkillsCountOnly() { // update the count line without re-rendering rows
+  const el = $("skill-count");
+  el.textContent = el.textContent.replace(/ · 已勾选 \d+$/, "")
+    + (checkedSkills.size ? ` · 已勾选 ${checkedSkills.size}` : "");
+}
+let searchTimer = null;
+$("skill-search").oninput = () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => { skillLimit = SKILL_PAGE; renderSkills(); }, 120);
+};
+$("skill-more").onclick = () => { skillLimit += SKILL_PAGE; renderSkills(); };
+$("bind-btn").onclick = async () => {
+  const ids = [...checkedSkills];
+  if (!ids.length) { $("bind-msg").textContent = "先勾选手册"; return; }
+  if (selMcp == null) { $("bind-msg").textContent = "先选择 MCP"; return; }
+  const priority = $("bind-priority").checked;
+  $("bind-btn").disabled = true;
+  try {
+    if (live) {
+      for (const skillId of ids) await invoke("bind_skill", {mcpId: selMcp, skillId, priority});
+      await refresh(); // re-reads bindings; also clears the checked set
+    } else {
+      ids.forEach(skillId => DB.bindings.push({mcp_id: selMcp, skill_id: skillId, priority, runs: 0, successes: 0}));
+      checkedSkills.clear(); renderMcps(); renderSkills();
+    }
+    $("bind-msg").textContent = `已添加 ${ids.length} 本手册到当前 MCP` + (live ? "" : "（样本）");
+  } catch (e) {
+    $("bind-msg").innerHTML = `<span class="err">绑定失败：${esc(e)}</span>`;
+    if (live) refresh().catch(() => {}); // some may have landed before the error
+  } finally { $("bind-btn").disabled = false; }
+};
+
+// ------------------------------------------------------------------ 路由
+function renderRoute() {
+  const r = lastRoute;
+  if (!r) {
+    $("route").innerHTML = '<p class="muted">输入任务后点「路由」。</p>';
+    $("route-dropped").innerHTML = "";
+    return;
+  }
+  $("route").innerHTML = r.candidates.length ? r.candidates.map(c => `
+    <div class="row"><span class="badge">${esc(TIER_LABEL[c.tier] || ("梯队 " + c.tier))}</span>
+      <span class="grow">${esc(c.mcp_name)} ×《${esc(c.skill_name)}》
+        ${c.reasons && c.reasons.length ? `<br><span class="muted">${esc(c.reasons.join("；"))}</span>` : ""}</span>
+      <span class="muted">分 ${Number(c.score).toFixed(2)} · 成功率 ${pct(c.combo_success_rate)} · 置信 ${pct(c.confidence)}</span></div>`).join("")
+    : '<p class="muted">没有候选组合。</p>';
+  $("route-dropped").innerHTML = r.dropped.length ? `
+    <details><summary>被排除的组合（${r.dropped.length}）</summary>
+    ${r.dropped.slice(0, 30).map(d => `<div class="row"><span class="grow muted">${esc(d.mcp_name)} ×《${esc(d.skill_name)}》</span><span class="muted">${esc(d.reason)}</span></div>`).join("")}
+    ${r.dropped.length > 30 ? `<p class="muted">…仅显示前 30 条</p>` : ""}</details>` : "";
+}
+// Browser-only stand-in so the preview still routes over the sample
+// library. Labelled as sample simulation; never presented as core routing.
+function sampleRoute(task) {
+  const ADJACENT = {"逆向":["渗透","安卓"],"渗透":["逆向"],"安卓":["逆向"]};
+  const matched = new Set(), dropped = [], candidates = [];
+  const hit = s => (s.triggers||[]).concat(s.tags||[]).some(w => w && task.toLowerCase().includes(w.toLowerCase()));
+  DB.skills.forEach(s => { if (hit(s)) (s.tags||[]).forEach(t => matched.add(t)); });
+  const boundKey = new Set(DB.bindings.map(b => b.mcp_id + ":" + b.skill_id));
+  for (const m of DB.mcps) for (const s of DB.skills) {
+    const routable = ["trial","active"].includes(m.status) && ["trial","active"].includes(s.status);
+    const anti = (s.anti_triggers||[]).some(w => w && task.includes(w));
+    if (anti) { dropped.push({mcp_name:m.name, skill_name:s.name, reason:"命中反触发词"}); continue; }
+    if (!routable) { dropped.push({mcp_name:m.name, skill_name:s.name, reason:"非可路由状态"}); continue; }
+    let tier = 0;
+    if (boundKey.has(m.id + ":" + s.id) && hit(s)) tier = 1;
+    else if ((s.tags||[]).some(t => matched.has(t)) && (m.tags||[]).some(t => matched.has(t))) tier = 2;
+    else if ((s.tags||[]).some(t => [...matched].some(mt => (ADJACENT[mt]||[]).includes(t)))) tier = 3;
+    else if ((s.tags||[]).includes("通用")) tier = 4;
+    if (!tier) { dropped.push({mcp_name:m.name, skill_name:s.name, reason:"标签不匹配"}); continue; }
+    const b = DB.bindings.find(x => x.mcp_id === m.id && x.skill_id === s.id);
+    candidates.push({mcp_id:m.id, mcp_name:m.name, skill_id:s.id, skill_name:s.name, tier,
+      score: 5 - tier, combo_success_rate: b && b.runs ? b.successes / b.runs : 0.5,
+      confidence: tier === 1 ? 0.8 : 0.4, reasons: [TIER_LABEL[tier] + "（样本模拟）"]});
+  }
+  candidates.sort((a,b) => a.tier - b.tier || b.score - a.score);
+  return {task, matched_tags:[...matched], candidates, dropped, top_manual_budget_tokens:null};
+}
+async function runRoute() {
+  const task = $("route-task").value.trim();
+  if (!task) { $("route-msg").textContent = "先输入任务"; return; }
+  $("route-btn").disabled = true;
+  $("route-msg").textContent = live ? "路由中…" : "样本模拟路由中…";
+  try {
+    lastRoute = live ? await invoke("route_task", {task}) : sampleRoute(task);
+    lastRoute.candidates = lastRoute.candidates || [];
+    lastRoute.dropped = lastRoute.dropped || [];
+    lastRoute.matched_tags = lastRoute.matched_tags || [];
+    $("route-msg").textContent =
+      (live ? "真路由（glovebox-core）" : "样本模拟路由（浏览器预览，非真数据）") +
+      ` · 命中标签：${lastRoute.matched_tags.join(" / ") || "无"}` +
+      (lastRoute.top_manual_budget_tokens != null
+        ? ` · 首选手册预算约 ${lastRoute.top_manual_budget_tokens} tokens` : "");
+    renderRoute(); renderChain();
+  } catch (e) {
+    $("route-msg").innerHTML = `<span class="err">路由失败：${esc(e)}</span>`;
+  } finally { $("route-btn").disabled = false; }
+}
+$("route-btn").onclick = runRoute;
+$("route-task").onkeydown = e => { if (e.key === "Enter") runRoute(); };
+
+// ---------------------------------------------------------------- 审核箱
+function renderAudit() {
+  const KIND = {add_mcp:"添加 MCP", skill_draft:"手册草稿"};
+  $("audit").innerHTML = DB.proposals.length ? DB.proposals.map(p => `
+    <div class="row"><span class="grow"><b>${esc(p.title)}</b>
+      <span class="badge">${esc(KIND[p.kind] || p.kind || "提议")}</span><br>
+      <span class="muted">${esc(p.reason)}</span></span>
     <button class="act" data-approve="${p.id}">批准</button><button class="ghost" data-reject="${p.id}">拒绝</button></div>`).join("")
     : '<p class="muted">审核箱是空的。</p>';
-  document.querySelectorAll("[data-approve],[data-reject]").forEach(el=>el.onclick=()=>{
-    DB.proposals = DB.proposals.filter(p=>p.id!==+(el.dataset.approve||el.dataset.reject)); renderAudit();
+  document.querySelectorAll("[data-approve],[data-reject]").forEach(el => el.onclick = async () => {
+    const approve = el.dataset.approve != null;
+    const id = +(el.dataset.approve || el.dataset.reject);
+    el.disabled = true;
+    try {
+      if (live) {
+        const msg = approve ? await invoke("approve_proposal", {id})
+                            : await invoke("reject_proposal", {id});
+        await refresh();
+        $("audit-msg").textContent = approve ? ("已批准" + (msg ? "：" + msg : "")) : "已拒绝";
+      } else {
+        DB.proposals = DB.proposals.filter(p => p.id !== id);
+        renderAudit();
+        $("audit-msg").textContent = (approve ? "已批准" : "已拒绝") + "（样本）";
+      }
+    } catch (e) {
+      el.disabled = false;
+      $("audit-msg").innerHTML = `<span class="err">${approve ? "批准" : "拒绝"}失败：${esc(e)}</span>`;
+    }
   });
 }
-$("mode").querySelectorAll("button").forEach(b=>b.onclick=()=>{
-  mode=b.dataset.mode;
-  $("mode").querySelectorAll("button").forEach(x=>x.classList.toggle("on",x===b));
+
+// ------------------------------------------------------------------ 启动
+$("mode").querySelectorAll("button").forEach(b => b.onclick = () => {
+  mode = b.dataset.mode;
+  $("mode").querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b));
   renderChain();
 });
-$("skill-search").oninput = renderSkills;
-$("bind-btn").onclick = ()=>{
-  const checked=[...document.querySelectorAll("#skills input:checked")].map(x=>+x.value);
-  checked.forEach(sid=>DB.bindings.push({mcp:selMcp,skill:sid,pri:false}));
-  $("bind-msg").textContent = checked.length?`已添加 ${checked.length} 本手册到当前 MCP`:"先勾选手册";
-  renderMcps(); renderSkills();
-};
-renderChain(); renderMcps(); renderSkills(); renderRoute(); renderAudit();
+(async () => {
+  selMcp = DB.mcps[0].id;
+  rebuildIndex();
+  renderAll();               // paint immediately (sample), then swap in real data
+  setSource();
+  if (invoke) {
+    try { await refresh(); }
+    catch (e) {
+      live = false; setSource();
+      banner("Tauri 真数据读取失败，已降级为样本数据：" + e);
+    }
+  }
+  runRoute();                // show a first routing for the prefilled task
+})();
 </script>
 </body>
 </html>

@@ -14,9 +14,28 @@ struct AppState {
 #[tauri::command]
 fn list_library(state: State<AppState>) -> Result<serde_json::Value, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
+    // McpServer itself carries no tool list; embed each server's probed
+    // tools so the workbench detail pane can show them without a
+    // per-server round trip.
+    let mut mcps = Vec::new();
+    for m in store.list_mcps().map_err(|e| e.to_string())? {
+        let tools = store.list_tools(m.id).map_err(|e| e.to_string())?;
+        let mut v = serde_json::to_value(&m).map_err(|e| e.to_string())?;
+        v["tools"] = serde_json::to_value(tools).map_err(|e| e.to_string())?;
+        mcps.push(v);
+    }
+    // Strip manual bodies: the workbench list never renders them and
+    // 101 manuals would make the IPC payload needlessly large. Bodies
+    // are fetched on demand through budgeted section loading.
+    let mut skills = Vec::new();
+    for s in store.list_skills().map_err(|e| e.to_string())? {
+        let mut v = serde_json::to_value(&s).map_err(|e| e.to_string())?;
+        if let Some(obj) = v.as_object_mut() { obj.remove("body"); }
+        skills.push(v);
+    }
     Ok(serde_json::json!({
-        "mcps": store.list_mcps().map_err(|e| e.to_string())?,
-        "skills": store.list_skills().map_err(|e| e.to_string())?,
+        "mcps": mcps,
+        "skills": skills,
         "bindings": store.list_bindings().map_err(|e| e.to_string())?,
         "proposals": store.list_proposals(true).map_err(|e| e.to_string())?,
     }))

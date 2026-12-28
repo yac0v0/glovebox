@@ -480,3 +480,22 @@ fn section_loading_budget_doctor_route_explanation() {
     assert!(r.dropped.iter().any(|x| x.reason.contains("不可路由")), "dropped {:?}", r.dropped.len());
     assert!(r.top_manual_budget_tokens > 0 && r.top_manual_budget_tokens <= DEFAULT_SKILL_BUDGET);
 }
+
+#[test]
+fn one_success_does_not_pollute_unrelated_route() {
+    // Regression 2026-12-29: a pyc-task win lifted a VM-bytecode combo
+    // above the firmware manual on a firmware task. Evidence shrinkage
+    // must keep the firmware manual on top after one foreign success.
+    let store = Store::open_memory().unwrap();
+    store.seed_reverse_catalog().unwrap();
+    store.seed_wudi_catalog().unwrap();
+    let before = store.route("固件镜像审计 firmware 字符串 熵").unwrap();
+    let top_before = before.candidates.first().unwrap().skill_name.clone();
+    // Simulate one success for every other candidate combo.
+    for c in before.candidates.iter().skip(1).take(5) {
+        store.record_outcome("pyc 字节码审计", c.mcp_id, c.skill_id, c.tier, true, "ok").unwrap();
+    }
+    let after = store.route("固件镜像审计 firmware 字符串 熵").unwrap();
+    assert_eq!(after.candidates.first().unwrap().skill_name, top_before,
+        "top changed {:?} -> {:?}", top_before, after.candidates.first().map(|c| &c.skill_name));
+}

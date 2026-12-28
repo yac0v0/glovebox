@@ -1533,7 +1533,14 @@ impl Store {
                     continue;
                 };
                 let combo_rate = binding.map(|b| b.success_rate()).unwrap_or(0.5);
-                let mut score = combo_rate * 40.0 + mcp.success_rate * 25.0;
+                // Evidence shrinkage: one success must not outweigh
+                // trigger/tag specificity on an unrelated task
+                // (cross-task pollution found 2026-12-29: a pyc win
+                // lifted a VM-bytecode combo above the firmware
+                // manual). Shrink toward the 0.5 prior until ~5 runs.
+                let (runs0, succ0) = binding.map(|b| (b.runs, b.successes)).unwrap_or((0, 0));
+                let combo_eff = (succ0 as f64 + 2.5) / (runs0 as f64 + 5.0);
+                let mut score = combo_eff * 40.0 + mcp.success_rate * 25.0;
                 // Trigger specificity: a manual whose own trigger
                 // words appear in the task outranks same-tag manuals
                 // that only matched through the shared tag.
@@ -1753,6 +1760,20 @@ impl Store {
         }
         if mcps.iter().all(|m| m.status != Status::Active) {
             warnings.push("尚无已探针转正的 MCP".into());
+        }
+        // Duplicate manuals (borrowed from skill-router-mcp): same
+        // content_hash under different names wastes budget and splits
+        // combination evidence. Report every group in full.
+        {
+            let mut by_hash: std::collections::HashMap<&str, Vec<&str>> = Default::default();
+            for s in skills.iter().filter(|s| !s.content_hash.is_empty()) {
+                by_hash.entry(&s.content_hash).or_default().push(&s.name);
+            }
+            let mut groups: Vec<_> = by_hash.values().filter(|g| g.len() > 1).collect();
+            groups.sort();
+            for g in groups {
+                warnings.push(format!("重复手册 {} 本同内容：{}", g.len(), g.join(" / ")));
+            }
         }
         Ok(DoctorReport {
             ok: problems.is_empty(),
