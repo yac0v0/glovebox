@@ -133,6 +133,31 @@ fn tool_risk_classification() {
     assert_eq!(classify_tool_risk("list_functions", "list"), "read");
     assert_eq!(classify_tool_risk("write_file", "write"), "write");
     assert_eq!(classify_tool_risk("delete_database", "drop"), "destructive");
+    // Real jadx-ai-mcp / GhidraMCP tool tables (2026-12-28 deep probe):
+    // bridge writes are named rename_*/set_*/add_*/clear_*, and read
+    // tools mention them or the noun "format" in their descriptions.
+    assert_eq!(classify_tool_risk("rename_class", "Renames a specific class."), "write");
+    assert_eq!(classify_tool_risk("rename_function_by_address", "Rename"), "write");
+    assert_eq!(classify_tool_risk("set_function_prototype", "Set prototype"), "write");
+    assert_eq!(classify_tool_risk("set_decompiler_comment", "Set comment"), "write");
+    assert_eq!(classify_tool_risk("add_comment", "Add a comment to decompiled code"), "write");
+    assert_eq!(classify_tool_risk("clear_cache", "Clear the decompilation cache"), "write");
+    assert_eq!(
+        classify_tool_risk(
+            "get_program_info",
+            "Identify the target program: name, format, language/architecture"
+        ),
+        "read"
+    );
+    assert_eq!(
+        classify_tool_risk(
+            "get_class_source",
+            "Fetch the Java source; use this before add_comment"
+        ),
+        "read"
+    );
+    assert_eq!(classify_tool_risk("list_methods", "List methods"), "read");
+    assert_eq!(classify_tool_risk("decompile_function", "Decompile"), "read");
 }
 
 #[test]
@@ -156,7 +181,7 @@ for line in sys.stdin:
 "#,
     )
     .unwrap();
-    let cmd = format!("python3 {}", script.display());
+    let cmd = format!("python3 \"{}\"", script.display());
     let probe = probe_stdio_mcp(&cmd, Duration::from_secs(10)).unwrap();
     assert_eq!(probe.server_name, "tiny");
     assert_eq!(probe.server_version, "9.9");
@@ -234,7 +259,7 @@ fn reverse_catalog_seeds_and_routes_with_confidence() {
     let store = Store::open_memory().unwrap();
     let (mcps, manuals) = store.seed_reverse_catalog().unwrap();
     assert_eq!(mcps, 9);
-    assert_eq!(manuals, 17);
+    assert_eq!(manuals, 19);
     // Idempotent re-seed.
     let (_, manuals2) = store.seed_reverse_catalog().unwrap();
     assert_eq!(manuals2, 0);
@@ -291,6 +316,19 @@ fn probe_http_mcp_sse_and_session() {
 #[test]
 fn probe_stdio_skips_banner_and_quoted_args() {
     assert_eq!(split_command_line(r#"uvx --from "a b" tool"#), vec!["uvx", "--from", "a b", "tool"]);
+    // Windows paths keep their backslashes, quoted or not (CI runs
+    // #4/#5: the splitter ate every separator, probe spawned a
+    // nonexistent path and windows core+cli went red).
+    assert_eq!(
+        split_command_line(r#"python3 "C:\Users\runneradmin\AppData\Local\Temp\banner mcp.py""#),
+        vec!["python3", r"C:\Users\runneradmin\AppData\Local\Temp\banner mcp.py"]
+    );
+    assert_eq!(
+        split_command_line(r"python3 C:\tools\tiny_mcp.py --stdio"),
+        vec!["python3", r"C:\tools\tiny_mcp.py", "--stdio"]
+    );
+    // Escapes still work where they mean something.
+    assert_eq!(split_command_line(r#"tool a\ b \"q\""#), vec!["tool", "a b", "\"q\""]);
     let dir = std::env::temp_dir().join(format!("glovebox-probe-banner-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("banner mcp.py");
@@ -326,4 +364,34 @@ fn deep_probe_judges_bridge_upstream_error_as_failure() {
     let good = serde_json::json!({"jsonrpc":"2.0","id":3,"result":{
         "content":[{"type":"text","text":"[{\"id\":\"local\"}]"}],"isError":false}});
     assert!(judge_deep_call(&good).0);
+}
+
+#[test]
+fn reverse_route_covers_webassembly_radare2_and_generic_fallback() {
+    // Regression (2026-12-28 task C): "WebAssembly" spelled out and
+    // "radare2/r2mcp" tasks routed to ZERO candidates -- the wasm
+    // manual only triggered on "wasm", r2mcp had no manual bound at
+    // all, and the catalog had no generic fallback.
+    let store = Store::open_memory().unwrap();
+    store.seed_reverse_catalog().unwrap();
+    let top = |task: &str| store.route(task).unwrap().candidates.into_iter().next()
+        .unwrap_or_else(|| panic!("empty route for {task}"));
+    let c = top("审计自有 WebAssembly 模块的校验逻辑");
+    assert!(c.skill_name.contains("WASM"), "got {}", c.skill_name);
+    let c = top("用 radare2 反汇编自有 ELF 找校验函数");
+    assert!(c.skill_name.contains("radare2"), "got {}", c.skill_name);
+    assert!(c.mcp_name.contains("radare2-mcp"), "got {}", c.mcp_name);
+    let c = top("分析自有 App 的 sqlite 本地数据库 WAL 明文存储");
+    assert!(c.skill_name.contains("移动端数据层"), "got {}", c.skill_name);
+    let c = top("抓包分析自有私有协议的帧格式");
+    assert!(c.skill_name.contains("协议逆向"), "got {}", c.skill_name);
+    // Unmatched task still gets the generic fallback, never empty.
+    let c = top("帮我看看这个奇怪文件");
+    assert_eq!(c.tier, 4);
+    assert!(c.skill_name.contains("通用"), "got {}", c.skill_name);
+    // Every catalog MCP has at least one bound manual (no orphans).
+    let bindings = store.list_bindings().unwrap();
+    for m in store.list_mcps().unwrap() {
+        assert!(bindings.iter().any(|b| b.mcp_id == m.id), "orphan MCP {}", m.name);
+    }
 }

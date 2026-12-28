@@ -23,8 +23,8 @@
 |---|---|---|---|
 | frida-mcp (dnakov) | Frida 1.30.0，13 工具 | `enumerate_devices` 真返回 local/socket/barebone；`list_processes` 看到自有 sleep 进程 | **active 转正** |
 | REA (morluto) | rea 7.2.0，288 工具 | `audit_release_exposure` 真审计自有 ELF，sha256 与本地一致，识别 elf | **active 转正** |
-| jadx-ai-mcp 桥 | 34 工具 | `get_all_classes` 报 Cannot connect to JADX plugin at 127.0.0.1:8650（GUI+插件未起） | trial，未转正（深探针拦下） |
-| GhidraMCP 桥 | ghidra-mcp，30 工具 | `list_methods` 报 BACKEND_UNAVAILABLE 127.0.0.1:8080（Ghidra 未起） | trial，未转正（深探针拦下） |
+| jadx-ai-mcp 桥 | 34 工具 | `get_all_classes` 报 Cannot connect to JADX plugin at 127.0.0.1:8650（GUI+插件未起） | trial，未转正（深探针拦下）；**第二轮已装本体并转正，见文末** |
+| GhidraMCP 桥 | ghidra-mcp，30 工具 | `list_methods` 报 BACKEND_UNAVAILABLE 127.0.0.1:8080（Ghidra 未起） | trial，未转正（深探针拦下）；**第二轮已装本体并转正，见文末** |
 | apktool-mcp-server | 16 工具（绕过上游写错的 logging/argparse 依赖直跑） | apktool 2.7.0 装好后 `health_check` 返回 apktool_available=true, version 2.7.0-dirty | trial（目录命令待上游修依赖） |
 | ReVa / IDA 官方 / ida-pro-mcp / r2mcp | 未探针（无 Ghidra 本体/正版 IDA/r2 6.2.6） | — | trial，不宣称可用 |
 
@@ -54,3 +54,62 @@ complete_run/run_trajectory 已进工具表（共 10 个）；无 run_id 的 che
   smali 里硬编码字符串明文可见；r2 分析自有 ELF 定位 main/check_license 与 .rodata 明文串。
   r2mcp 仍需 radare2 ≥6.2.6，未装不宣称。
 - cargo test 全仓 16/16（core 15 + cli 1）。
+
+## 第二轮（同日晚）：jadx / Ghidra 本体替代通道 + 深探针转正
+
+边界不变：只用自有样例（`examples/reverse-task/src/` 的 SampleApp.java / sample.c
+自编译）做授权审计。工具本体装在本地 `tools-dl/`（1.6G，不入库，.gitignore 已加）。
+
+### 通道实测（按顺序试的）
+
+| 通道 | 结果 |
+|---|---|
+| apt（noble 现有 lists，azure.archive.ubuntu.com） | **无 jadx / ghidra 包**（`apt-cache policy` 无候选）；但补装了完整版 `openjdk-21-jre`（原只有 headless 版，jadx-gui/Ghidra GUI 缺 AWT headful 库直接 HeadlessException）、`xdotool`、`imagemagick` |
+| pip / PyPI | `pyghidra` 只有桥、仍需 Ghidra 本体；`uv 0.14.0` 经 pip venv 装好（目录命令的 `uvx` 原不在 PATH，深探针首跑 spawn 失败如实暴露） |
+| Maven Central | `io.github.skylot:jadx-cli` metadata 可达（200，8.5s）——CLI 备用通道成立，但无 GUI 插件宿主，未用 |
+| GitHub API + release CDN | **本轮恢复**（上一轮空回复是暂时性）：api.github.com 200，jadx zip 74MB/26.7s、Ghidra zip 570MB 均直下成功。镜像通道因此未用——官方包 + 官方 digest 可得时不用第三方镜像；真要用镜像也必须拿官方 digest 校验 |
+| 官方备用版本 | Ghidra 最新 12.2，但 GhidraMCP 2.0 扩展锁定 12.1.4，改下 **12.1.4** 匹配版，避免扩展版本拒装 |
+
+### hash 校验（来源：GitHub API asset `digest`，Ghidra 另与 release notes 的 SHA-256 一致）
+
+| 包 | 版本 | sha256 校验 |
+|---|---|---|
+| jadx-1.5.7.zip | v1.5.7 | `1755e424…cbf3` 与 API digest 一致 |
+| jadx-ai-mcp-6.5.0.jar（插件） | v6.5.0 | `adff6108…bcca` 一致 |
+| ghidra_12.1.4_PUBLIC_20260921.zip | 12.1.4 | `ddac49f9…2d4db` 与 API digest 一致 |
+| GhidraMCP-release-2-0.zip | 2.0 | `ebf904fd…2e72` 一致（内含 12.1.4 扩展 zip + python wheel） |
+
+### 本体真跑 + 深探针转正（新鲜库 seed-reverse，Glovebox 本体 probe）
+
+- **jadx 1.5.7**：CLI 反编译自有 SampleApp.jar，`checkLicense` 与硬编码串
+  `GB-SAMPLE-2026` 还原正确。插件 jar 经 `jadx plugins --install-jar` 装入
+  （插件声明 requiredJadxVersion 1.5.1，1.5.7 上可跑）；Xvfb 下起 jadx-gui
+  加载样例，插件延迟初始化后 8650 监听。深探针
+  `probe 5 --deep get_all_classes` 真返回 `defpackage.SampleApp`，
+  `get_class_source` 真返回反编译源码 → **jadx-ai-mcp 转正 active**（34 工具）。
+- **Ghidra 12.1.4**：`analyzeHeadless` 导入自有 ELF 分析+保存成功；
+  扩展解压进 `Ghidra/Extensions/GhidraMCP`，工具配置
+  `_code_browser.tcd` 写入 Developer 包插件（等价于 GUI 里 Configure 勾选），
+  Xvfb 下过首启用户协议、打开项目双击程序进 CodeBrowser 后后端
+  `127.0.0.1:8080` 监听。深探针 `probe 1 --deep list_methods` 真返回
+  （首项 `_init`，detail 只取首个 content 项），补 `list_strings` 真返回
+  ELF 字符串表（地址+值）→ **GhidraMCP 转正 active**（30 工具）。
+
+### 本轮抓到的真问题
+
+1. **jadx 插件绑 `*:8650` 全网卡**，日志却写 `http://127.0.0.1:8650/`。
+   无鉴权 HTTP 后端暴露在局域网——用完即关 GUI（本轮已关，两后端端口确认关闭）；
+   路由/手册应标注此风险。GhidraMCP 后端是真回环 `[::ffff:127.0.0.1]:8080`。
+2. **工具风险分类误判**（真实工具表抓到）：`rename_*`/`set_*`/`add_comment`/
+   `clear_cache` 被分 read（写词表缺这些动词），`get_program_info` 因描述里
+   名词 "format" 被分 destructive。已修 `classify_tool_risk`：名字 token 优先
+   （补 rename/set/add/clear），描述只作兜底且用动词形、去掉裸 format/add/set；
+   真实工具名回归测试已加，cargo test 全仓绿（core 16 + cli 1）。
+3. 深探针 detail 只取首个 content 项，`list_methods` 这类多项返回证据偏弱
+   （只有 `_init`）；靠补探 `list_strings` 才有硬证据。后续可拼前 N 项。
+
+### 仍未做
+
+- ReVa（需 Ghidra 12+，本机装的是插件匹配的 12.1.4，理论可探，未探不宣称）、
+  IDA（需正版）仍 trial。jadx/Ghidra 转正状态在探针库 `tools-dl/probe.db`，
+  GUI 关闭后桥即不可用——转正证明的是"宿主起来时真能调用"，不是常驻可用。

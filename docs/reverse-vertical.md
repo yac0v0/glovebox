@@ -1,7 +1,7 @@
 # 逆向垂直整合（2026-12-28）
 
 先拿逆向做垂直：真实逆向 MCP 目录 + 用户 Skill 包蒸馏手册 + 独有闭环机制。
-种子命令：`glovebox seed-reverse`（8 MCP 以 trial 入库，未探针不宣称可用；17 本手册多对多绑定）。
+种子命令：`glovebox seed-reverse`（9 MCP 以 trial 入库，未探针不宣称可用；19 本手册多对多绑定，含 radare2 手册与通用兜底，每 MCP 至少一本绑定）。
 
 ## 逆向 MCP 目录（真实项目）
 

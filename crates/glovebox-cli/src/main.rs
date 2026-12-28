@@ -86,6 +86,10 @@ fn main() {
             EvalCase { task: "协议逆向抓包私有协议".into(), expect_skill_contains: "协议逆向".into() },
             EvalCase { task: "wasm jsvmp 还原".into(), expect_skill_contains: "WASM".into() },
             EvalCase { task: ".net dnspy 混淆逆向".into(), expect_skill_contains: ".NET".into() },
+            EvalCase { task: "审计自有 WebAssembly 模块校验逻辑".into(), expect_skill_contains: "WASM".into() },
+            EvalCase { task: "radare2 反汇编自有 ELF".into(), expect_skill_contains: "radare2".into() },
+            EvalCase { task: "sqlite 本地数据库 wal 明文存储".into(), expect_skill_contains: "移动端数据层".into() },
+            EvalCase { task: "私有协议帧格式抓包".into(), expect_skill_contains: "协议逆向".into() },
         ]).map(|r| serde_json::to_string_pretty(&r).unwrap()),
         "trajectory" => {
             let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);

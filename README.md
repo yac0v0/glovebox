@@ -81,7 +81,7 @@ cd src-tauri && cargo build --release
 
 ## 状态
 
-v0.1 内核：注册表、标签路由、组合成功率、stdio+HTTP MCP 探针（深探针真调用才转正）、Skill 入库状态机、AI 提议队列、run 生命周期与轨迹、CLI 与工作台 MCP server。逆向垂直已真连 REA（288 工具）与 frida-mcp（13 工具）深探针转正；jadx/Ghidra 桥浅探针通、深探针因宿主未起被拦在 trial。证据见 `docs/probe-evidence-2026-12-28.md`，`cargo test` 16/16。桌面壳骨架就绪，三平台构建由 CI 验证。
+v0.1 内核：注册表、标签路由、组合成功率、stdio+HTTP MCP 探针（深探针真调用才转正）、Skill 入库状态机、AI 提议队列、run 生命周期与轨迹、CLI 与工作台 MCP server。逆向垂直已真连 REA（288 工具）、frida-mcp（13 工具）与 radare2-mcp/r2mcp 1.9.0（源码构建 radare2 6.2.6，深探针真开自有 ELF）转正；jadx/Ghidra 桥浅探针通、深探针因宿主未起被拦在 trial。WASM/私有协议/移动数据层三类自有样例真任务已跑，`eval-reverse` 10/10。证据见 `docs/probe-evidence-2026-12-28.md` 与 `docs/audit-tasks-evidence-2026-12-28.md`，`cargo test` 17/17。桌面壳骨架就绪，三平台构建由 CI 验证。
 
 路线图：真实工具链垂直验证 → 手册格式开放与多场景 → 手册分享/可信注册表 → 三维视图 → 副经理统一队列。
 

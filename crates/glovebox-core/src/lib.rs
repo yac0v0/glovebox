@@ -818,30 +818,56 @@ impl Store {
 
 pub fn classify_tool_risk(name: &str, description: &str) -> &'static str {
     // Token-based matching: "skill" must not trigger "kill".
-    let t = format!("{} {}", name.to_lowercase(), description.to_lowercase());
-    let tokens: Vec<&str> = t
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|x| !x.is_empty())
-        .collect();
-    let has = |keys: &[&str]| {
+    // Name tokens decide first: real jadx/Ghidra bridges name their
+    // writes rename_*/set_*/add_comment/clear_cache, while read tools
+    // mention write verbs in prose ("use this before add_comment",
+    // "identify the target program: name, format, ..."). Scanning the
+    // description with the same word list both missed those writes
+    // (classified read) and flagged get_program_info destructive on
+    // the noun "format". Description is only a fallback, with verb
+    // forms and no bare "format"/"add"/"set".
+    fn tokens(s: &str) -> Vec<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+    let name_tokens = tokens(name);
+    let desc_tokens = tokens(description);
+    let has = |toks: &[String], keys: &[&str]| {
         keys.iter().any(|k| {
             if k.is_ascii() {
-                tokens.contains(k)
+                toks.iter().any(|t| t == k)
             } else {
-                t.contains(k)
+                name.contains(k) || description.contains(k)
             }
         })
     };
-    const DESTRUCTIVE: &[&str] = &[
+    const DESTRUCTIVE_NAME: &[&str] = &[
         "delete", "remove", "drop", "destroy", "kill", "format", "wipe", "删除", "销毁",
     ];
-    const WRITE: &[&str] = &[
-        "write", "create", "update", "send", "post", "execute", "run", "patch", "upload", "submit",
-        "report", "propose", "写入", "发送", "执行", "创建", "修改",
+    const WRITE_NAME: &[&str] = &[
+        "write", "create", "update", "send", "post", "execute", "run", "patch", "upload",
+        "submit", "report", "propose", "rename", "set", "add", "clear", "写入", "发送",
+        "执行", "创建", "修改",
     ];
-    if has(DESTRUCTIVE) {
+    const DESTRUCTIVE_DESC: &[&str] = &[
+        "delete", "deletes", "remove", "removes", "drop", "destroy", "kill", "wipe",
+        "删除", "销毁",
+    ];
+    const WRITE_DESC: &[&str] = &[
+        "write", "writes", "create", "creates", "update", "updates", "rename", "renames",
+        "patch", "patches", "upload", "execute", "send", "submit", "写入", "发送", "执行",
+        "创建", "修改",
+    ];
+    if has(&name_tokens, DESTRUCTIVE_NAME) {
         "destructive"
-    } else if has(WRITE) {
+    } else if has(&name_tokens, WRITE_NAME) {
+        "write"
+    } else if has(&desc_tokens, DESTRUCTIVE_DESC) {
+        "destructive"
+    } else if has(&desc_tokens, WRITE_DESC) {
         "write"
     } else {
         "read"
@@ -895,8 +921,14 @@ pub fn judge_deep_call(resp: &serde_json::Value) -> (bool, String) {
 }
 
 
-/// Split a command line honoring single/double quotes and backslash
-/// escapes, so paths with spaces survive (`"C:\Program Files\..."`).
+/// Split a command line honoring single/double quotes, so paths with
+/// spaces survive (`"C:\Program Files\..."`).
+///
+/// A backslash is an escape only before a quote, another backslash, or
+/// (outside quotes) whitespace. Before any other character it stays
+/// literal: Windows paths (`C:\Users\...\server.py`, quoted or not)
+/// must not lose their separators. Eating every backslash broke the
+/// stdio probe on Windows CI (runs #4/#5) while Unix stayed green.
 pub fn split_command_line(command_line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -909,14 +941,26 @@ pub fn split_command_line(command_line: &str) -> Vec<String> {
                 if c == q {
                     quote = None;
                 } else if c == '\\' && q == '"' {
-                    if let Some(n) = chars.next() { cur.push(n); }
+                    match chars.peek() {
+                        Some(&n) if n == '"' || n == '\\' => { cur.push(n); chars.next(); }
+                        _ => cur.push('\\'),
+                    }
                 } else {
                     cur.push(c);
                 }
             }
             None => match c {
                 '\'' | '"' => { quote = Some(c); has = true; }
-                '\\' => { if let Some(n) = chars.next() { cur.push(n); has = true; } }
+                '\\' => {
+                    has = true;
+                    match chars.peek() {
+                        Some(&n) if n == '"' || n == '\'' || n == '\\' || n.is_whitespace() => {
+                            cur.push(n);
+                            chars.next();
+                        }
+                        _ => cur.push('\\'),
+                    }
+                }
                 c if c.is_whitespace() => {
                     if has || !cur.is_empty() { out.push(std::mem::take(&mut cur)); has = false; }
                 }
@@ -1287,6 +1331,8 @@ pub fn adjacent_tags(tag: &str) -> &'static [&'static str] {
         "协议" | "protocol" => &["逆向", "渗透", "reverse", "penetration"],
         "固件" | "firmware" => &["逆向", "reverse"],
         "安卓" | "android" => &["逆向", "reverse"],
+        "反汇编" | "disassembly" => &["逆向", "reverse"],
+        "wasm" | "webassembly" => &["逆向", "协议", "reverse", "protocol"],
         _ => &[],
     }
 }
@@ -2002,7 +2048,7 @@ impl Store {
             ("apktool-mcp-server", "stdio", "uv run --directory apktool-mcp-server apktool_mcp_server.py", &["安卓", "逆向"], &[("decode_apk", "decode apk resources and smali"), ("rebuild_apk", "rebuild apk (write)")]),
             ("frida-mcp (dnakov)", "stdio", "frida-mcp", &["安卓", "动态", "逆向"], &[("attach", "attach to process"), ("hook_function", "hook function at runtime (write)")]),
             ("REA (morluto)", "stdio", "npx --yes rea-agents --mcp", &["逆向", "安卓", "协议"], &[("analyze_binary", "analyze binary/apk/electron"), ("inspect_behavior", "inspect app behavior")]),
-            ("radare2-mcp (r2mcp)", "stdio", "r2pm -r r2mcp", &["逆向", "反汇编"], &[("open_file", "open binary in radare2"), ("analyze", "analyze functions"), ("disassemble", "disassemble")]),
+            ("radare2-mcp (r2mcp)", "stdio", "r2pm -r r2mcp", &["逆向", "反汇编"], &[("open_file", "open binary in radare2"), ("analyze", "analyze functions"), ("disassemble", "disassemble"), ("list_functions", "list functions"), ("list_strings", "list strings")]),
         ];
         let mut mcp_ids: Vec<i64> = Vec::new();
         for (name, transport, command, tags, tools) in mcps {
@@ -2022,27 +2068,36 @@ impl Store {
         // full text stays in the user's original packs.
         // (name, triggers, tags, requires, acceptance, bind_mcp_indexes)
         let manuals: &[(&str, &str, &str, &str, &str, &[usize])] = &[
-            ("逆向思维内核", "逆向,破解,协议分析,加固", "逆向", "decompile", "观察/假设/验证/结论四分，三证据规则，结论附失效条件。", &[0, 2, 7]),
+            ("逆向思维内核", "逆向,破解,协议分析,加固", "逆向", "decompile", "观察/假设/验证/结论四分，三证据规则，结论附失效条件。", &[0, 2, 7, 8, 1, 3]),
             ("逆向作战流程", "逆向,补丁,注册机,导出工具", "逆向", "decompile,xrefs", "成功判据先行，闸门地图，最小改动点，等长补丁纪律，验收交付。", &[0, 2]),
-            ("原生授权与注册机", "授权,注册机,license,原生客户端", "逆向", "decompile,xrefs", "证据链识别算法（块长/密钥长/RTTI），定位校验分支与关键常量。", &[0, 2]),
+            ("原生授权与注册机", "授权,注册机,license,原生客户端", "逆向", "decompile,xrefs", "证据链识别算法（块长/密钥长/RTTI），定位校验分支与关键常量。", &[0, 2, 8]),
             (".NET 逆向", "dotnet,.net,dnspy,混淆", "逆向", "decompile", "壳/混淆识别，字符串解密静态求值，等长 IL 补丁栈平衡。", &[7]),
             ("引擎资源逆向", "游戏,引擎,资源,容器", "逆向", "decompile", "引擎源码搭加载链对照反编译，魔数与头部字段识别。", &[0, 7]),
-            ("移动端数据层逆向", "安卓,sqlite,数据层,本地数据,frida,动态", "安卓,逆向", "decompile_class,hook_function", "代码层加固与数据层明文分层判断，双快照 diff，WAL 优先。", &[6, 4]),
-            ("协议逆向", "协议,抓包,私有协议,网络协议", "协议,逆向", "inspect_behavior", "先判是不是 HTTP，魔数分代际，首包身份字段，分片与 MSS。", &[7]),
+            ("移动端数据层逆向", "安卓,sqlite,数据层,本地数据,本地数据库,wal,明文存储,frida,动态", "安卓,逆向", "decompile_class,hook_function", "代码层加固与数据层明文分层判断，双快照 diff，WAL 优先；DELETE 不等于擦除，查 WAL/freelist 残留，修复走静态加密+secure_delete。", &[6, 4]),
+            ("协议逆向", "协议,抓包,私有协议,网络协议,帧格式,tcp协议,udp协议", "协议,逆向", "inspect_behavior", "先判是不是 HTTP，魔数/版本/类型/长度/校验字段逐个对齐，首包身份字段，分片与 MSS；明文凭据与弱校验（如单字节 XOR）单列，长度字段先设上限再分配。", &[7]),
             ("VMProtect 与反调试", "vmprotect,vmp,虚拟化保护,反调试", "逆向", "decompile,disassemble", "派发器/handler/虚拟栈结构，指令识别法，滚动解密。", &[2, 0]),
-            ("WASM/JSVMP 还原", "wasm,jsvmp,js混淆", "逆向", "inspect_behavior", "探针注入 dump 常量，真机 instantiate 替代公式复现。", &[7]),
+            ("WASM/JSVMP 还原", "wasm,webassembly,.wasm,jsvmp,js混淆", "逆向,wasm", "inspect_behavior", "strings 先查数据段明文常量，探针注入 dump 常量，真机 instantiate 替代公式复现；客户端校验只作审计发现，授权判定须回服务端。", &[7]),
             ("Web/JS 逆向", "web逆向,js逆向,补环境,hook", "逆向,协议", "inspect_behavior", "补环境方法论，日志 hook 优先级，入参/返回契约矩阵。", &[7]),
             ("去混淆反混淆", "去混淆,反混淆,混淆", "逆向", "decompile", "识别混淆类型并给出可复现还原路径。", &[0, 2, 4]),
             ("VM 字节码逆向", "vm,字节码,虚拟机", "逆向", "decompile,disassemble", "handler 语义恢复与字节码映射证据链。", &[2]),
-            ("反调试绕过", "反调试,anti-debug,调试检测", "逆向,调试", "disassemble,patch", "枚举检测点并逐个验证绕过，不误伤正常路径。", &[2]),
+            ("反调试绕过", "反调试,anti-debug,调试检测", "逆向,调试", "disassemble,patch", "枚举检测点并逐个验证绕过，不误伤正常路径。", &[2, 8]),
             ("UPX 脱壳", "upx,脱壳,加壳", "逆向", "analyze_binary", "识别壳与入口，脱壳后验证导入表与可运行性。", &[0, 7]),
-            ("二进制保护绕过", "保护绕过,校验绕过,patch", "逆向", "patch,xrefs", "最小改动点定位，补丁前后行为对照。", &[2, 0]),
+            ("二进制保护绕过", "保护绕过,校验绕过,patch", "逆向", "patch,xrefs", "最小改动点定位，补丁前后行为对照。", &[2, 0, 8]),
             ("安卓 APK 逆向", "apk,安卓逆向,smali,jadx", "安卓,逆向", "decompile_class,decode_apk", "jadx 看逻辑、apktool 看资源，关键函数定位与证据。", &[4, 5]),
+            ("radare2 反汇编审计", "radare2,r2mcp,反汇编,二进制审计", "逆向,反汇编", "open_file,analyze,disassemble", "深探针先真开自有样例（工具表静态注册不算可用）；aaa/afl/iz 定位函数与明文串，pdf 看校验分支，结论附地址与哈希证据。需 radare2 ≥6.2.6。", &[8, 7]),
+            ("通用审计方法论", "通用审计", "通用", "inspect_behavior", "边界先行（自有/授权样本），观察/假设/验证/结论四分，证据可复现，失败换路并汇总上报。", &[7, 8]),
             ("SRC 漏洞挖掘（相邻探路）", "src,众测,bug bounty,漏洞挖掘", "渗透", "inspect_behavior", "五阶段 intake→recon→enum→hunt→report，合规红线先行。", &[7]),
         ];
         let mut skill_count = 0usize;
         for (name, triggers, tags, requires, acceptance, binds) in manuals {
             let sid = if let Some(existing) = self.list_skills()?.into_iter().find(|s| s.name == *name) {
+                // Catalog-owned fields refresh on re-seed (trigger fixes
+                // must reach existing DBs); status/body/priority are the
+                // user's and stay untouched.
+                self.conn.execute(
+                    "UPDATE skills SET triggers=?1, tags=?2, requires=?3, acceptance=?4 WHERE id=?5",
+                    params![triggers, tags, requires, acceptance, existing.id],
+                )?;
                 existing.id
             } else {
                 skill_count += 1;

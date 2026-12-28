@@ -5,4 +5,8 @@ src-tauri/gen
 *.db-journal
 .DS_Store
 .env
-src-tauri/icons/icon.png
+
+.local-tools/
+examples/audit-tasks/wasm/*.wasm
+
+tools-dl/
