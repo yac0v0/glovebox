@@ -167,3 +167,91 @@ for line in sys.stdin:
         .any(|(n, _, r)| n == "delete_thing" && r == "destructive"));
     assert!(!probe.snapshot_hash.is_empty());
 }
+
+#[test]
+fn glass_intervention_pause_switch_abort() {
+    let store = seeded();
+    let run = store.start_run("逆向授权校验 license").unwrap();
+    assert_eq!(run.status, "running");
+    let paused = store.report_checkpoint(run.id, "准备 patch 校验分支", "high").unwrap();
+    assert_eq!(paused.status, "paused");
+    // Agent cannot continue past a high-risk checkpoint by itself:
+    // only intervene() (the human glove) resumes or switches.
+    let switched = store.intervene(run.id, "switch").unwrap();
+    assert_eq!(switched.status, "running");
+    assert_ne!(
+        (switched.mcp_id, switched.skill_id),
+        (run.mcp_id, run.skill_id),
+        "switch must move to an untried combination"
+    );
+    let aborted = store.intervene(run.id, "abort").unwrap();
+    assert_eq!(aborted.status, "aborted");
+    let traj = store.run_trajectory(run.id).unwrap();
+    assert!(traj.contains("paused") && traj.contains("intervention"));
+}
+
+#[test]
+fn failure_reroutes_across_tiers_until_exhausted() {
+    let store = seeded();
+    let mut run = store.start_run("逆向授权校验 license").unwrap();
+    let first_tier = run.tier;
+    let mut tiers_seen = vec![first_tier];
+    for _ in 0..30 {
+        run = store.fail_and_reroute(run.id, "test failure").unwrap();
+        if run.status == "exhausted" {
+            break;
+        }
+        tiers_seen.push(run.tier);
+    }
+    assert_eq!(run.status, "exhausted");
+    assert!(tiers_seen.windows(2).all(|w| w[1] >= w[0]), "tiers walk outward: {tiers_seen:?}");
+    assert!(tiers_seen.iter().any(|t| *t >= 3), "adjacent-tag exploration reached: {tiers_seen:?}");
+    // No combination was retried.
+    let mut tried = run.tried.clone();
+    tried.sort();
+    tried.dedup();
+    assert_eq!(tried.len(), run.tried.len());
+}
+
+#[test]
+fn chain_depth_cap_and_permission_shrink() {
+    let store = seeded();
+    let run = store.start_run("逆向授权校验 license").unwrap();
+    let mcps = store.list_mcps().unwrap();
+    let (a, b, c, d) = (mcps[0].id, mcps[1].id, mcps[2].id, mcps[3].id);
+    store.chain_call(run.id, a, b, &["read".into(), "write".into()]).unwrap();
+    // Widening is refused.
+    assert!(store.chain_call(run.id, b, c, &["read".into(), "delete".into()]).is_err());
+    store.chain_call(run.id, b, c, &["read".into()]).unwrap();
+    store.chain_call(run.id, c, d, &["read".into()]).unwrap();
+    // Depth 4 exceeds the cap.
+    assert!(store.chain_call(run.id, d, a, &["read".into()]).is_err());
+    assert_eq!(store.list_chain(run.id).unwrap().len(), 3);
+}
+
+#[test]
+fn reverse_catalog_seeds_and_routes_with_confidence() {
+    let store = Store::open_memory().unwrap();
+    let (mcps, manuals) = store.seed_reverse_catalog().unwrap();
+    assert_eq!(mcps, 8);
+    assert_eq!(manuals, 17);
+    // Idempotent re-seed.
+    let (_, manuals2) = store.seed_reverse_catalog().unwrap();
+    assert_eq!(manuals2, 0);
+    let route = store.route("安卓 apk 逆向 jadx 看授权逻辑").unwrap();
+    assert!(!route.candidates.is_empty());
+    assert!(route.candidates.iter().all(|c| c.confidence > 0.0 && c.confidence <= 1.0));
+    let report = store
+        .evaluate_route(&[
+            EvalCase { task: "vmprotect 虚拟化保护反调试".into(), expect_skill_contains: "VMProtect".into() },
+            EvalCase { task: "upx 脱壳加壳".into(), expect_skill_contains: "UPX".into() },
+            EvalCase { task: "协议逆向抓包私有协议".into(), expect_skill_contains: "协议逆向".into() },
+        ])
+        .unwrap();
+    assert_eq!(report.top3_hits, 3, "misses: {:?}", report.misses);
+    // Isolation policy derives from tool risk.
+    let ida = store.list_mcps().unwrap().into_iter().find(|m| m.name.contains("ida-pro")).unwrap();
+    assert_eq!(store.isolation_policy(ida.id).unwrap(), "checkpoint-writes");
+    assert_eq!(source_trust("builtin"), "trusted");
+    assert_eq!(source_trust("ai_draft"), "untrusted");
+}

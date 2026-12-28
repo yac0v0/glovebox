@@ -208,6 +208,10 @@ pub struct Candidate {
     pub tier: i64,
     pub score: f64,
     pub combo_success_rate: f64,
+    /// Borrowed from SkillRoute: an explicit confidence so the glass
+    /// shows how much evidence backs this ranking, not just the order.
+    /// 0..1, grows with combination runs, shrinks on outer tiers.
+    pub confidence: f64,
     pub reasons: Vec<String>,
 }
 
@@ -257,6 +261,18 @@ CREATE TABLE IF NOT EXISTS evidence(
   id INTEGER PRIMARY KEY, task TEXT NOT NULL, mcp_id INTEGER NOT NULL,
   skill_id INTEGER NOT NULL, tier INTEGER NOT NULL DEFAULT 1,
   success INTEGER NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS runs(
+  id INTEGER PRIMARY KEY, task TEXT NOT NULL, mcp_id INTEGER NOT NULL,
+  skill_id INTEGER NOT NULL, tier INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'running', tried TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS run_events(
+  id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, kind TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS chain_hops(
+  id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, depth INTEGER NOT NULL,
+  from_mcp INTEGER NOT NULL, to_mcp INTEGER NOT NULL,
+  permissions TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
 ";
 
 fn join_csv(v: &[String]) -> String {
@@ -1141,6 +1157,19 @@ impl Store {
                 };
                 let combo_rate = binding.map(|b| b.success_rate()).unwrap_or(0.5);
                 let mut score = combo_rate * 40.0 + mcp.success_rate * 25.0;
+                // Trigger specificity: a manual whose own trigger
+                // words appear in the task outranks same-tag manuals
+                // that only matched through the shared tag.
+                let trigger_hits = skill
+                    .triggers
+                    .iter()
+                    .filter(|t| t.len() >= 2 && task_lower.contains(&t.to_lowercase()))
+                    .count();
+                if trigger_hits > 0 {
+                    let bonus = (trigger_hits as f64 * 12.0).min(36.0);
+                    score += bonus;
+                    reasons.push(format!("触发词命中 {trigger_hits} +{bonus:.0}"));
+                }
                 score += (5.0 - mcp.avg_cost.min(5.0)) * 3.0; // cheaper is better
                 score += (5.0 - (mcp.queue_len as f64).min(5.0)) * 2.0; // shorter queue
                 if binding.map(|b| b.priority).unwrap_or(false) {
@@ -1159,8 +1188,27 @@ impl Store {
                     score -= 5.0;
                     reasons.push("试用期 -5".into());
                 }
+                // Diversity exploration bonus: under-tried combinations
+                // get a decaying bonus so one early winner cannot starve
+                // every other pairing of evidence. Cap +8, gone by ~64 runs.
+                let combo_runs = binding.map(|b| b.runs).unwrap_or(0);
+                let explore = (8.0 / ((combo_runs + 1) as f64).sqrt()).min(8.0);
+                if explore >= 1.0 {
+                    score += explore;
+                    reasons.push(format!("多样性探索 +{explore:.1}（组合已跑 {combo_runs} 次）"));
+                }
                 reasons.push(format!("组合成功率 {:.0}%", combo_rate * 100.0));
                 reasons.push(format!("MCP 成功率 {:.0}%", mcp.success_rate * 100.0));
+                let evidence_weight = (combo_runs as f64) / (combo_runs as f64 + 5.0);
+                let tier_weight = match tier {
+                    1 => 1.0,
+                    2 => 0.8,
+                    3 => 0.5,
+                    _ => 0.3,
+                };
+                let confidence =
+                    ((0.3 + 0.7 * evidence_weight) * tier_weight * (0.5 + 0.5 * combo_rate))
+                        .clamp(0.0, 1.0);
                 candidates.push(Candidate {
                     mcp_id: mcp.id,
                     mcp_name: mcp.name.clone(),
@@ -1169,6 +1217,7 @@ impl Store {
                     tier,
                     score,
                     combo_success_rate: combo_rate,
+                    confidence,
                     reasons,
                 });
             }
@@ -1180,6 +1229,29 @@ impl Store {
                     .unwrap_or(std::cmp::Ordering::Equal),
             )
         });
+        // Diversity rerank: the same manual bound into many MCPs must
+        // not flood the head of the list and hide other manuals.
+        // At most 2 combinations per skill in the first pass; the
+        // rest follow in score order.
+        // Rerank within each tier only: tier order is a hard rule.
+        let mut reranked: Vec<Candidate> = Vec::new();
+        for tier in 1..=4 {
+            let mut head: Vec<Candidate> = Vec::new();
+            let mut tail: Vec<Candidate> = Vec::new();
+            let mut per_skill: BTreeMap<i64, usize> = BTreeMap::new();
+            for c in candidates.iter().filter(|c| c.tier == tier) {
+                let n = per_skill.entry(c.skill_id).or_insert(0);
+                if *n < 2 {
+                    *n += 1;
+                    head.push(c.clone());
+                } else {
+                    tail.push(c.clone());
+                }
+            }
+            head.extend(tail);
+            reranked.extend(head);
+        }
+        let candidates = reranked;
         Ok(RouteResult {
             task: task.to_string(),
             matched_tags,
@@ -1328,5 +1400,422 @@ impl Store {
         }
         self.audit("seed", "sample_seeded", "reverse-engineering sample set");
         Ok(())
+    }
+}
+
+// ------------------------------------------------- glass intervention
+//
+// The differentiating loop competitors do not close: a run is visible
+// on the glass, checkpoints can pause it for a human decision
+// (continue / switch combination / abort), failure automatically
+// reroutes to the next untried combination (walking tiers outward to
+// adjacent tags), and MCP->MCP chain calls are depth-capped with
+// permissions that may only shrink, every hop traced.
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Run {
+    pub id: i64,
+    pub task: String,
+    pub mcp_id: i64,
+    pub skill_id: i64,
+    pub tier: i64,
+    pub status: String, // running | paused | done | aborted | exhausted
+    pub tried: Vec<String>, // "mcp_id:skill_id" already attempted
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChainHop {
+    pub depth: i64,
+    pub from_mcp: i64,
+    pub to_mcp: i64,
+    pub permissions: Vec<String>,
+}
+
+pub const MAX_CHAIN_DEPTH: i64 = 3;
+
+impl Store {
+    fn run_event(&self, run_id: i64, kind: &str, detail: &str) {
+        let _ = self.conn.execute(
+            "INSERT INTO run_events(run_id,kind,detail,created_at) VALUES(?1,?2,?3,?4)",
+            params![run_id, kind, detail, now()],
+        );
+    }
+
+    pub fn get_run(&self, id: i64) -> Result<Run> {
+        self.conn
+            .query_row(
+                "SELECT id,task,mcp_id,skill_id,tier,status,tried FROM runs WHERE id=?1",
+                params![id],
+                |r| {
+                    Ok(Run {
+                        id: r.get(0)?,
+                        task: r.get(1)?,
+                        mcp_id: r.get(2)?,
+                        skill_id: r.get(3)?,
+                        tier: r.get(4)?,
+                        status: r.get(5)?,
+                        tried: split_csv(&r.get::<_, String>(6)?),
+                    })
+                },
+            )
+            .map_err(|_| Error::Msg(format!("run {id} not found")))
+    }
+
+    /// Start a run: route the task and pin the top combination.
+    pub fn start_run(&self, task: &str) -> Result<Run> {
+        let route = self.route(task)?;
+        let top = route
+            .candidates
+            .first()
+            .ok_or_else(|| Error::Msg("no routable combination for task".into()))?;
+        self.conn.execute(
+            "INSERT INTO runs(task,mcp_id,skill_id,tier,status,tried,created_at) VALUES(?1,?2,?3,?4,'running',?5,?6)",
+            params![task, top.mcp_id, top.skill_id, top.tier, format!("{}:{}", top.mcp_id, top.skill_id), now()],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.run_event(id, "started", &format!("{} + {} (tier {})", top.mcp_name, top.skill_name, top.tier));
+        self.get_run(id)
+    }
+
+    /// Agent reports a checkpoint on the glass. High-risk checkpoints
+    /// pause the run until the human decides; the agent cannot
+    /// self-approve past them.
+    pub fn report_checkpoint(&self, run_id: i64, note: &str, risk: &str) -> Result<Run> {
+        let run = self.get_run(run_id)?;
+        if run.status != "running" {
+            return msg(format!("run {run_id} is {}, not running", run.status));
+        }
+        self.run_event(run_id, "checkpoint", &format!("[{risk}] {note}"));
+        if risk == "high" || risk == "destructive" {
+            self.conn.execute("UPDATE runs SET status='paused' WHERE id=?1", params![run_id])?;
+            self.run_event(run_id, "paused", "awaiting human decision on the glass");
+        }
+        self.get_run(run_id)
+    }
+
+    /// Human intervention through the glove: continue, switch to the
+    /// next untried combination, or abort. Only valid while paused
+    /// (switch/abort also allowed while running: the human owns the glass).
+    pub fn intervene(&self, run_id: i64, decision: &str) -> Result<Run> {
+        let run = self.get_run(run_id)?;
+        match decision {
+            "continue" => {
+                if run.status != "paused" {
+                    return msg("continue only applies to a paused run");
+                }
+                self.conn.execute("UPDATE runs SET status='running' WHERE id=?1", params![run_id])?;
+                self.run_event(run_id, "intervention", "human: continue");
+                self.get_run(run_id)
+            }
+            "switch" => {
+                self.run_event(run_id, "intervention", "human: switch combination");
+                self.reroute(run_id, "human switch")
+            }
+            "abort" => {
+                self.conn.execute("UPDATE runs SET status='aborted' WHERE id=?1", params![run_id])?;
+                self.run_event(run_id, "intervention", "human: abort");
+                self.get_run(run_id)
+            }
+            other => msg(format!("unknown intervention: {other}")),
+        }
+    }
+
+    /// Record failure of the current combination and automatically
+    /// reroute to the next untried one. Tier order does the walking:
+    /// bound -> same-tag -> adjacent-tag exploration -> generic.
+    /// When nothing untried remains the run is `exhausted` and the
+    /// full tried list is the report, never a silent retry loop.
+    pub fn fail_and_reroute(&self, run_id: i64, detail: &str) -> Result<Run> {
+        let run = self.get_run(run_id)?;
+        self.record_outcome(&run.task, run.mcp_id, run.skill_id, run.tier, false, detail)?;
+        self.run_event(run_id, "failed", detail);
+        self.reroute(run_id, detail)
+    }
+
+    fn reroute(&self, run_id: i64, why: &str) -> Result<Run> {
+        let run = self.get_run(run_id)?;
+        let route = self.route(&run.task)?;
+        let next = route.candidates.iter().find(|c| {
+            !run.tried.contains(&format!("{}:{}", c.mcp_id, c.skill_id))
+        });
+        match next {
+            Some(c) => {
+                let mut tried = run.tried.clone();
+                tried.push(format!("{}:{}", c.mcp_id, c.skill_id));
+                self.conn.execute(
+                    "UPDATE runs SET mcp_id=?1,skill_id=?2,tier=?3,status='running',tried=?4 WHERE id=?5",
+                    params![c.mcp_id, c.skill_id, c.tier, tried.join(","), run_id],
+                )?;
+                self.run_event(
+                    run_id,
+                    "rerouted",
+                    &format!("{why} -> {} + {} (tier {})", c.mcp_name, c.skill_name, c.tier),
+                );
+                self.get_run(run_id)
+            }
+            None => {
+                self.conn.execute("UPDATE runs SET status='exhausted' WHERE id=?1", params![run_id])?;
+                self.run_event(run_id, "exhausted", &format!("all {} combinations tried", run.tried.len()));
+                self.get_run(run_id)
+            }
+        }
+    }
+
+    pub fn complete_run(&self, run_id: i64, detail: &str) -> Result<Run> {
+        let run = self.get_run(run_id)?;
+        self.record_outcome(&run.task, run.mcp_id, run.skill_id, run.tier, true, detail)?;
+        self.conn.execute("UPDATE runs SET status='done' WHERE id=?1", params![run_id])?;
+        self.run_event(run_id, "done", detail);
+        self.get_run(run_id)
+    }
+
+    /// MCP -> MCP chain call. Depth cap 3; permissions may only
+    /// shrink relative to the previous hop (first hop: any subset is
+    /// the ceiling). Every hop is traced on the glass.
+    pub fn chain_call(
+        &self,
+        run_id: i64,
+        from_mcp: i64,
+        to_mcp: i64,
+        permissions: &[String],
+    ) -> Result<ChainHop> {
+        let hops = self.list_chain(run_id)?;
+        let depth = hops.len() as i64 + 1;
+        if depth > MAX_CHAIN_DEPTH {
+            self.run_event(run_id, "chain_blocked", &format!("depth {depth} exceeds cap {MAX_CHAIN_DEPTH}"));
+            return msg(format!("chain depth {depth} exceeds cap {MAX_CHAIN_DEPTH}"));
+        }
+        if let Some(prev) = hops.last() {
+            let widened: Vec<&String> = permissions
+                .iter()
+                .filter(|p| !prev.permissions.contains(p))
+                .collect();
+            if !widened.is_empty() {
+                self.run_event(run_id, "chain_blocked", &format!("permission widening: {widened:?}"));
+                return msg(format!("chain permissions may only shrink, widened: {widened:?}"));
+            }
+            if prev.to_mcp != from_mcp {
+                return msg("chain hop must continue from the previous hop's target");
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO chain_hops(run_id,depth,from_mcp,to_mcp,permissions,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![run_id, depth, from_mcp, to_mcp, permissions.join(","), now()],
+        )?;
+        self.run_event(run_id, "chain_hop", &format!("depth {depth}: {from_mcp} -> {to_mcp} [{}]", permissions.join(",")));
+        Ok(ChainHop { depth, from_mcp, to_mcp, permissions: permissions.to_vec() })
+    }
+
+    pub fn list_chain(&self, run_id: i64) -> Result<Vec<ChainHop>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT depth,from_mcp,to_mcp,permissions FROM chain_hops WHERE run_id=?1 ORDER BY depth",
+        )?;
+        let rows = stmt.query_map(params![run_id], |r| {
+            Ok(ChainHop {
+                depth: r.get(0)?,
+                from_mcp: r.get(1)?,
+                to_mcp: r.get(2)?,
+                permissions: split_csv(&r.get::<_, String>(3)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_run_events(&self, run_id: i64) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT kind,detail FROM run_events WHERE run_id=?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![run_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+// ------------------------------------------- borrowed from competitors
+//
+// SkillRoute has confidence + evaluation; SkillRelay has trajectory
+// learning + version distribution; Capability Registry has trusted
+// sources; MCP Skills Registry has execution isolation + audit.
+// Each is borrowed in Glovebox's own shape below. What none of them
+// close — glass intervention, automatic failure reroute across
+// tiers, combination-level diversity evidence, chain permission
+// shrink — lives in the run loop above.
+
+/// Trusted-source grading (borrowed: Capability Registry).
+/// builtin > manual import > ai draft; unknown sources grade lowest
+/// and ingestion keeps them in trial until evidence accumulates.
+pub fn source_trust(source: &str) -> &'static str {
+    match source {
+        "builtin" => "trusted",
+        "manual" | "import" => "reviewed",
+        "ai_draft" => "untrusted",
+        _ => "unknown",
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalCase {
+    pub task: String,
+    pub expect_skill_contains: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalReport {
+    pub total: usize,
+    pub top1_hits: usize,
+    pub top3_hits: usize,
+    pub misses: Vec<String>,
+}
+
+impl Store {
+    /// Route evaluation harness (borrowed: SkillRoute). Fixed cases,
+    /// top-1/top-3 hit rates, misses named — routing changes must
+    /// show their numbers, ugly ones included.
+    pub fn evaluate_route(&self, cases: &[EvalCase]) -> Result<EvalReport> {
+        let mut report = EvalReport { total: cases.len(), top1_hits: 0, top3_hits: 0, misses: vec![] };
+        for case in cases {
+            let route = self.route(&case.task)?;
+            let hit = |c: &Candidate| c.skill_name.contains(&case.expect_skill_contains);
+            if route.candidates.first().map(|c| hit(c)).unwrap_or(false) {
+                report.top1_hits += 1;
+            }
+            if route.candidates.iter().take(3).any(hit) {
+                report.top3_hits += 1;
+            } else {
+                report.misses.push(case.task.clone());
+            }
+        }
+        Ok(report)
+    }
+
+    /// Full run trajectory export (borrowed: SkillRelay trajectories,
+    /// MCP Skills Registry audit): events, chain hops, tried combos,
+    /// outcome evidence — one JSON document a human can replay.
+    pub fn run_trajectory(&self, run_id: i64) -> Result<String> {
+        let run = self.get_run(run_id)?;
+        let events: Vec<serde_json::Value> = self
+            .list_run_events(run_id)?
+            .into_iter()
+            .map(|(k, d)| serde_json::json!({"kind": k, "detail": d}))
+            .collect();
+        let chain = self.list_chain(run_id)?;
+        Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "run": run, "events": events, "chain": chain,
+        }))
+        .unwrap_or_default())
+    }
+
+    /// Execution-isolation policy per MCP (borrowed: MCP Skills
+    /// Registry): derived from probed tool risk. Destructive tools
+    /// force glass confirmation; write tools need checkpointing;
+    /// read-only servers run free. Policy is data the host enforces.
+    pub fn isolation_policy(&self, mcp_id: i64) -> Result<String> {
+        let tools = self.list_tools(mcp_id)?;
+        if tools.iter().any(|t| t.risk == "destructive") {
+            Ok("confirm-each-destructive".into())
+        } else if tools.iter().any(|t| t.risk == "write") {
+            Ok("checkpoint-writes".into())
+        } else {
+            Ok("read-only-free".into())
+        }
+    }
+}
+
+// ------------------------------------------------- reverse catalog seed
+//
+// Real reverse-engineering MCP servers (researched 2026-12-28) and
+// manuals distilled from the user's own skill packs, registered as
+// trial entries: catalogued and routable, but not probed and not
+// claimed working until the user installs and probes them.
+
+impl Store {
+    pub fn seed_reverse_catalog(&self) -> Result<(usize, usize)> {
+        // (name, transport, command-or-repo, tags, tools[(name, desc)])
+        let mcps: &[(&str, &str, &str, &[&str], &[(&str, &str)])] = &[
+            ("GhidraMCP (LaurieWired)", "stdio", "uvx --from git+https://github.com/LaurieWired/GhidraMCP ghidra-mcp --ghidra-server http://127.0.0.1:8080/", &["逆向", "反编译"], &[("decompile_function", "decompile function to pseudo-C"), ("list_methods", "list methods"), ("list_strings", "list strings"), ("xrefs", "cross references"), ("rename_function", "rename function (write)")]),
+            ("ReVa Ghidra MCP", "http", "http://localhost:8080/mcp/message", &["逆向", "反编译"], &[("decompile", "decompile with context fragments"), ("rename_symbol", "rename symbol (write)")]),
+            ("ida-pro-mcp (mrexodia)", "http", "http://127.0.0.1:13337/mcp", &["逆向", "反编译", "调试"], &[("decompile", "decompile function"), ("disassemble", "disassemble"), ("xrefs", "cross references"), ("patch", "patch bytes (write)"), ("py_eval", "evaluate python in IDA (write)")]),
+            ("IDA MCP (Hex-Rays official)", "http", "https://github.com/HexRaysSA/ida-mcp", &["逆向", "反编译"], &[("decompile", "decompile function")]),
+            ("jadx-ai-mcp", "http", "https://github.com/zinja-coder/jadx-ai-mcp", &["安卓", "逆向", "反编译"], &[("decompile_class", "decompile apk class to java"), ("rename", "rename symbol (write)"), ("xrefs", "cross references")]),
+            ("apktool-mcp-server", "stdio", "https://github.com/zinja-coder/apktool-mcp-server", &["安卓", "逆向"], &[("decode_apk", "decode apk resources and smali"), ("rebuild_apk", "rebuild apk (write)")]),
+            ("frida-mcp (dnakov)", "stdio", "https://github.com/dnakov/frida-mcp", &["安卓", "动态", "逆向"], &[("attach", "attach to process"), ("hook_function", "hook function at runtime (write)")]),
+            ("REA (morluto)", "stdio", "npx rea-agents setup", &["逆向", "安卓", "协议"], &[("analyze_binary", "analyze binary/apk/electron"), ("inspect_behavior", "inspect app behavior")]),
+        ];
+        let mut mcp_ids: Vec<i64> = Vec::new();
+        for (name, transport, command, tags, tools) in mcps {
+            if let Some(existing) = self.list_mcps()?.into_iter().find(|m| m.name == *name) {
+                mcp_ids.push(existing.id);
+                continue;
+            }
+            let tag_vec: Vec<String> = tags.iter().map(|s| s.to_string()).collect();
+            let id = self.add_mcp(name, transport, command, &tag_vec, Status::Trial)?;
+            for (n, d) in *tools {
+                self.upsert_tool(id, n, d)?;
+            }
+            mcp_ids.push(id);
+        }
+        // Manuals distilled from the user's packs (triggers/tags/
+        // requires/acceptance/fallback); bodies are condensed method,
+        // full text stays in the user's original packs.
+        // (name, triggers, tags, requires, acceptance, bind_mcp_indexes)
+        let manuals: &[(&str, &str, &str, &str, &str, &[usize])] = &[
+            ("逆向思维内核", "逆向,破解,协议分析,加固", "逆向", "decompile", "观察/假设/验证/结论四分，三证据规则，结论附失效条件。", &[0, 2, 7]),
+            ("逆向作战流程", "逆向,补丁,注册机,导出工具", "逆向", "decompile,xrefs", "成功判据先行，闸门地图，最小改动点，等长补丁纪律，验收交付。", &[0, 2]),
+            ("原生授权与注册机", "授权,注册机,license,原生客户端", "逆向", "decompile,xrefs", "证据链识别算法（块长/密钥长/RTTI），定位校验分支与关键常量。", &[0, 2]),
+            (".NET 逆向", "dotnet,.net,dnspy,混淆", "逆向", "decompile", "壳/混淆识别，字符串解密静态求值，等长 IL 补丁栈平衡。", &[7]),
+            ("引擎资源逆向", "游戏,引擎,资源,容器", "逆向", "decompile", "引擎源码搭加载链对照反编译，魔数与头部字段识别。", &[0, 7]),
+            ("移动端数据层逆向", "安卓,sqlite,数据层,本地数据", "安卓,逆向", "decompile_class,hook_function", "代码层加固与数据层明文分层判断，双快照 diff，WAL 优先。", &[4, 6]),
+            ("协议逆向", "协议,抓包,私有协议,网络协议", "协议,逆向", "inspect_behavior", "先判是不是 HTTP，魔数分代际，首包身份字段，分片与 MSS。", &[7]),
+            ("VMProtect 与反调试", "vmprotect,vmp,虚拟化保护,反调试", "逆向", "decompile,disassemble", "派发器/handler/虚拟栈结构，指令识别法，滚动解密。", &[2, 0]),
+            ("WASM/JSVMP 还原", "wasm,jsvmp,js混淆", "逆向", "inspect_behavior", "探针注入 dump 常量，真机 instantiate 替代公式复现。", &[7]),
+            ("Web/JS 逆向", "web逆向,js逆向,补环境,hook", "逆向,协议", "inspect_behavior", "补环境方法论，日志 hook 优先级，入参/返回契约矩阵。", &[7]),
+            ("去混淆反混淆", "去混淆,反混淆,混淆", "逆向", "decompile", "识别混淆类型并给出可复现还原路径。", &[0, 2, 4]),
+            ("VM 字节码逆向", "vm,字节码,虚拟机", "逆向", "decompile,disassemble", "handler 语义恢复与字节码映射证据链。", &[2]),
+            ("反调试绕过", "反调试,anti-debug,调试检测", "逆向,调试", "disassemble,patch", "枚举检测点并逐个验证绕过，不误伤正常路径。", &[2]),
+            ("UPX 脱壳", "upx,脱壳,加壳", "逆向", "analyze_binary", "识别壳与入口，脱壳后验证导入表与可运行性。", &[0, 7]),
+            ("二进制保护绕过", "保护绕过,校验绕过,patch", "逆向", "patch,xrefs", "最小改动点定位，补丁前后行为对照。", &[2, 0]),
+            ("安卓 APK 逆向", "apk,安卓逆向,smali,jadx", "安卓,逆向", "decompile_class,decode_apk", "jadx 看逻辑、apktool 看资源，关键函数定位与证据。", &[4, 5]),
+            ("SRC 漏洞挖掘（相邻探路）", "src,众测,bug bounty,漏洞挖掘", "渗透", "inspect_behavior", "五阶段 intake→recon→enum→hunt→report，合规红线先行。", &[7]),
+        ];
+        let mut skill_count = 0usize;
+        for (name, triggers, tags, requires, acceptance, binds) in manuals {
+            let sid = if let Some(existing) = self.list_skills()?.into_iter().find(|s| s.name == *name) {
+                existing.id
+            } else {
+                skill_count += 1;
+                self.add_skill(&Skill {
+                    id: 0,
+                    name: name.to_string(),
+                    version: "1".into(),
+                    status: Status::Trial,
+                    triggers: split_csv(triggers),
+                    anti_triggers: vec![],
+                    tags: split_csv(tags),
+                    priority_tag: false,
+                    requires: split_csv(requires),
+                    acceptance: acceptance.to_string(),
+                    fallback: "失败换同标签手册，再失败相邻标签探路（逆向↔渗透/协议），全失败汇总上报。".into(),
+                    body: format!("# {name}\n\n验收：{acceptance}\n\n全文见用户原始 Skill 包，本条为入库蒸馏版（触发/标签/绑定/验收）。\n"),
+                    content_hash: String::new(),
+                    source: "import".into(),
+                })?
+            };
+            for (i, &mi) in binds.iter().enumerate() {
+                if let Some(&mid) = mcp_ids.get(mi) {
+                    self.bind(mid, sid, i == 0)?;
+                }
+            }
+        }
+        self.audit("reverse-catalog", "seeded", &format!("{} MCP, {} manuals", mcp_ids.len(), manuals.len()));
+        Ok((mcp_ids.len(), skill_count))
     }
 }

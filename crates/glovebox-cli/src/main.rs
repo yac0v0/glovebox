@@ -45,6 +45,17 @@ fn main() {
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
     let result: Result<String> = match cmd {
         "seed" => store.seed_sample().map(|_| "sample seeded".into()),
+        "seed-reverse" => store
+            .seed_reverse_catalog()
+            .map(|(m, s)| format!("reverse catalog seeded: {m} MCP (trial, unprobed), {s} new manuals")),
+        "run" => {
+            let task = args[1..].join(" ");
+            store.start_run(&task).map(|r| serde_json::to_string_pretty(&r).unwrap())
+        }
+        "trajectory" => {
+            let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            store.run_trajectory(id)
+        }
         "route" => {
             let task = args[1..].join(" ");
             store
