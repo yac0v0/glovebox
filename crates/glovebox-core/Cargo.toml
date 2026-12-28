@@ -1,0 +1,11 @@
+[package]
+name = "glovebox-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Glovebox core: MCP registry, skill library, tag routing, audit-gated ingestion"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

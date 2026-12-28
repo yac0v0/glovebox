@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glovebox 工作台</title>
+<style>
+  :root{--bg:#0e1116;--panel:#161b22;--line:#262d38;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+  header{display:flex;align-items:center;gap:16px;padding:14px 20px;border-bottom:1px solid var(--line)}
+  header h1{font-size:17px;margin:0} header .sub{color:var(--muted);font-size:12px}
+  .mode{margin-left:auto;display:flex;border:1px solid var(--line);border-radius:999px;overflow:hidden}
+  .mode button{background:none;border:0;color:var(--muted);padding:6px 14px;cursor:pointer;font-size:13px}
+  .mode button.on{background:var(--accent);color:#fff}
+  main{display:grid;grid-template-columns:1.2fr .8fr;gap:16px;padding:16px 20px;max-width:1280px;margin:0 auto}
+  @media(max-width:860px){main{grid-template-columns:1fr}}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+  h2{font-size:14px;margin:0 0 12px;color:var(--muted);font-weight:600;letter-spacing:.04em}
+  .glass{border:1px solid var(--line);border-radius:10px;padding:14px;background:linear-gradient(180deg,rgba(88,166,255,.06),transparent)}
+  .chain{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .node{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#0d1117}
+  .node b{display:block;font-size:13px}.node span{color:var(--muted);font-size:12px}
+  .node.live{border-color:var(--accent)} .node.fail{border-color:var(--bad)} .arrow{color:var(--muted)}
+  .timeline{margin:14px 0 0;padding:0;list-style:none}
+  .timeline li{padding:6px 0;border-top:1px dashed var(--line);color:var(--muted)}
+  .timeline li b{color:var(--text);font-weight:500}
+  .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+  .card{border:1px solid var(--line);border-radius:10px;padding:12px;cursor:pointer;background:#0d1117}
+  .card.sel{border-color:var(--accent)} .card b{display:block}
+  .tag{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:0 8px;margin:4px 4px 0 0;font-size:12px;color:var(--muted)}
+  .tag.pri{color:var(--warn);border-color:var(--warn)}
+  .row{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px dashed var(--line)}
+  .row:first-of-type{border-top:0}.grow{flex:1}.muted{color:var(--muted);font-size:12px}
+  button.act{background:var(--accent);border:0;color:#fff;border-radius:8px;padding:6px 14px;cursor:pointer}
+  button.ghost{background:none;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:6px 14px;cursor:pointer}
+  .badge{font-size:12px;border-radius:999px;padding:0 8px;border:1px solid var(--line);color:var(--muted)}
+  .badge.trial{color:var(--warn);border-color:var(--warn)} .badge.active{color:var(--ok);border-color:var(--ok)}
+  input[type=search]{width:100%;background:#0d1117;border:1px solid var(--line);border-radius:8px;color:var(--text);padding:8px 10px;margin-bottom:10px}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>🧤 Glovebox</h1><div class="sub">无尘车间的玻璃 · AI 干活，你观察与选择</div></div>
+  <div class="mode" id="mode">
+    <button data-mode="auto" class="on">🤖 AI 自主</button>
+    <button data-mode="user">✋ 用户选择</button>
+  </div>
+</header>
+<main>
+  <div style="display:grid;gap:16px;align-content:start">
+    <section>
+      <h2>执行视图 · 玻璃</h2>
+      <div class="glass">
+        <div class="muted">任务：逆向 SampleApp.exe 找授权校验逻辑（DSH · DeepSeek）</div>
+        <div class="chain" id="chain" style="margin-top:12px"></div>
+        <ul class="timeline" id="timeline"></ul>
+      </div>
+    </section>
+    <section>
+      <h2>MCP 库 · 点选查看</h2>
+      <div class="cards" id="mcps"></div>
+      <div id="mcp-detail" style="margin-top:14px"></div>
+      <h2 style="margin-top:18px">Skill 库 · 勾选添加绑定到当前 MCP</h2>
+      <input type="search" id="skill-search" placeholder="搜索手册 / 标签 / 触发词">
+      <div id="skills"></div>
+      <div style="margin-top:12px"><button class="act" id="bind-btn">添加选中手册</button> <span class="muted" id="bind-msg"></span></div>
+    </section>
+  </div>
+  <div style="display:grid;gap:16px;align-content:start">
+    <section>
+      <h2>路由 · 三梯队</h2>
+      <div id="route"></div>
+      <p class="muted">① 已绑定优先 → ② 同标签自动匹配 → ③ 相邻标签探路。同一本手册可在多个 MCP 内同时优先。</p>
+    </section>
+    <section>
+      <h2>审核箱</h2>
+      <div id="audit"></div>
+      <p class="muted">AI 只能提议，批准键只在你手里。经验入库永远由你确认。</p>
+    </section>
+  </div>
+</main>
+<script>
+// Sample data mirrors `glovebox seed`. In the Tauri shell this page calls
+// the Rust core through Tauri commands; in a plain browser it renders the
+// sample library so the workbench can be previewed anywhere.
+const DB = {
+  mcps: [
+    {id:1,name:"REA MCP",status:"active",tags:["逆向"],pri:true,tools:["decompile","xrefs","rename_symbol"]},
+    {id:2,name:"Ghidra MCP",status:"active",tags:["逆向"],pri:false,tools:["analyze_binary","list_functions"]},
+    {id:3,name:"Frida MCP",status:"trial",tags:["逆向","安卓"],pri:false,tools:["attach_process","hook_function"]},
+    {id:4,name:"Jadx MCP",status:"trial",tags:["安卓","逆向"],pri:false,tools:["decompile_apk"]},
+  ],
+  skills: [
+    {id:1,name:"授权校验逆向",tags:["逆向"],triggers:["逆向","授权校验"]},
+    {id:2,name:"加壳入口分析",tags:["逆向"],triggers:["加壳","脱壳"]},
+    {id:3,name:"渗透探路：授权面侦察",tags:["渗透"],triggers:["渗透","探路"]},
+    {id:4,name:"安卓动态调试",tags:["安卓"],triggers:["frida","hook"]},
+    {id:5,name:"通用问题拆解",tags:["通用"],triggers:["拆解"]},
+  ],
+  bindings: [ {mcp:1,skill:1,pri:true},{mcp:2,skill:1,pri:true},{mcp:1,skill:2,pri:false},{mcp:3,skill:4,pri:true},{mcp:4,skill:4,pri:false} ],
+  proposals: [ {id:1,title:"AI 提议添加 Jadx MCP",reason:"任务需要 APK 反编译，现有工具链缺口"} ],
+};
+let selMcp = 1, mode = "auto";
+const $ = id => document.getElementById(id);
+const esc = s => s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+function renderChain(){
+  const steps = [
+    ["DeepSeek","DSH 下任务","live"],["Glovebox MCP","路由 · 已绑定优先","live"],
+    ["REA MCP","《授权校验逆向》","live"],["加壳入口","Skill 失效","fail"],
+    ["渗透 Skill","相邻标签探路","live"],["授权面侦察","摸到本地 IPC 入口","live"]];
+  $("chain").innerHTML = steps.map(([a,b,c],i)=>
+    `${i?'<span class="arrow">→</span>':''}<div class="node ${c}"><b>${a}</b><span>${b}</span></div>`).join("");
+  $("timeline").innerHTML = [
+    "<b>路由</b> ① 已绑定组合 REA ×《授权校验逆向》优先执行",
+    "<b>卡住</b> 加壳入口挡住静态分析，检查点未过",
+    mode==="auto" ? "<b>自主换路</b> AI 切渗透 Skill 探路并说明理由" : "<b>等待选择</b> 换 Skill / 换 MCP / 暂停上报，由你拍板",
+    "<b>证据</b> 本地 IPC 授权入口已定位，经验草稿待审核入库",
+  ].map(t=>`<li>${t}</li>`).join("");
+}
+function renderMcps(){
+  $("mcps").innerHTML = DB.mcps.map(m=>`
+    <div class="card ${m.id===selMcp?'sel':''}" data-mcp="${m.id}">
+      <b>${esc(m.name)}</b><span class="badge ${m.status}">${m.status==="active"?"正式":"试用"}</span>
+      <div>${m.tags.map(t=>`<span class="tag">${t}</span>`).join("")}${m.pri?'<span class="tag pri">★ 优先</span>':''}</div>
+    </div>`).join("");
+  document.querySelectorAll("[data-mcp]").forEach(el=>el.onclick=()=>{selMcp=+el.dataset.mcp;renderMcps();renderSkills();});
+  const m = DB.mcps.find(x=>x.id===selMcp);
+  const bound = DB.bindings.filter(b=>b.mcp===selMcp);
+  $("mcp-detail").innerHTML = `<b>${esc(m.name)}</b> <span class="muted">工具：${m.tools.join(" · ")}</span>` +
+    bound.map(b=>{const s=DB.skills.find(x=>x.id===b.skill);
+      return `<div class="row"><span class="grow">📖 ${esc(s.name)} ${b.pri?'<span class="tag pri">① 优先</span>':''}</span>
+      <button class="ghost" data-unbind="${b.skill}">移除</button></div>`}).join("");
+  document.querySelectorAll("[data-unbind]").forEach(el=>el.onclick=()=>{
+    DB.bindings = DB.bindings.filter(b=>!(b.mcp===selMcp && b.skill===+el.dataset.unbind));
+    renderMcps(); renderSkills(); renderRoute();
+  });
+}
+function renderSkills(){
+  const q = $("skill-search").value.trim().toLowerCase();
+  $("skills").innerHTML = DB.skills
+    .filter(s=>!q || (s.name+s.tags.join()+s.triggers.join()).toLowerCase().includes(q))
+    .map(s=>{const bound = DB.bindings.some(b=>b.mcp===selMcp && b.skill===s.id);
+      return `<label class="row"><input type="checkbox" value="${s.id}" ${bound?"disabled":""}>
+      <span class="grow">📖 ${esc(s.name)} ${s.tags.map(t=>`<span class="tag">${t}</span>`).join("")}</span>
+      <span class="muted">${bound?"已绑定到此 MCP":"触发："+s.triggers.join("/")}</span></label>`}).join("");
+}
+function renderRoute(){
+  const rows = [
+    ["① 已绑定","REA ×《授权校验逆向》","组合成功率 80% · 优先标记"],
+    ["① 已绑定","Ghidra ×《授权校验逆向》","同一手册多 MCP 优先 · 组合成功率 100%"],
+    ["② 同标签","Frida ×《加壳入口分析》","标签匹配自动配"],
+    ["③ 探路","REA ×《渗透探路：授权面侦察》","逆向失败后相邻标签开路"],
+  ];
+  $("route").innerHTML = rows.map(([a,b,c])=>`<div class="row"><span class="badge">${a}</span><span class="grow">${b}</span><span class="muted">${c}</span></div>`).join("");
+}
+function renderAudit(){
+  $("audit").innerHTML = DB.proposals.length ? DB.proposals.map(p=>`
+    <div class="row"><span class="grow"><b>${esc(p.title)}</b><br><span class="muted">${esc(p.reason)}</span></span>
+    <button class="act" data-approve="${p.id}">批准</button><button class="ghost" data-reject="${p.id}">拒绝</button></div>`).join("")
+    : '<p class="muted">审核箱是空的。</p>';
+  document.querySelectorAll("[data-approve],[data-reject]").forEach(el=>el.onclick=()=>{
+    DB.proposals = DB.proposals.filter(p=>p.id!==+(el.dataset.approve||el.dataset.reject)); renderAudit();
+  });
+}
+$("mode").querySelectorAll("button").forEach(b=>b.onclick=()=>{
+  mode=b.dataset.mode;
+  $("mode").querySelectorAll("button").forEach(x=>x.classList.toggle("on",x===b));
+  renderChain();
+});
+$("skill-search").oninput = renderSkills;
+$("bind-btn").onclick = ()=>{
+  const checked=[...document.querySelectorAll("#skills input:checked")].map(x=>+x.value);
+  checked.forEach(sid=>DB.bindings.push({mcp:selMcp,skill:sid,pri:false}));
+  $("bind-msg").textContent = checked.length?`已添加 ${checked.length} 本手册到当前 MCP`:"先勾选手册";
+  renderMcps(); renderSkills();
+};
+renderChain(); renderMcps(); renderSkills(); renderRoute(); renderAudit();
+</script>
+</body>
+</html>

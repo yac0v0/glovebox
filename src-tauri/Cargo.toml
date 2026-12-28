@@ -1,0 +1,15 @@
+[package]
+name = "glovebox-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Glovebox desktop shell (Tauri 2). The kernel lives in glovebox-core; this crate is only the window."
+
+[dependencies]
+glovebox-core = { path = "../crates/glovebox-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

@@ -1,0 +1,248 @@
+//! Glovebox CLI and workbench MCP server.
+//!
+//! Usage:
+//!   glovebox [--db <path>] seed
+//!   glovebox [--db <path>] route "<task>"
+//!   glovebox [--db <path>] list
+//!   glovebox [--db <path>] add-mcp <name> <command...> [--tags a,b]
+//!   glovebox [--db <path>] probe <mcp-id>
+//!   glovebox [--db <path>] ingest-skill <file.md>
+//!   glovebox [--db <path>] approve-skill <id> | approve-proposal <id>
+//!   glovebox [--db <path>] proposals
+//!   glovebox [--db <path>] mcp        # stdio MCP server for host agents
+
+use glovebox_core::*;
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::time::Duration;
+
+fn db_path(args: &[String]) -> (String, Vec<String>) {
+    let mut db = std::env::var("GLOVEBOX_DB").unwrap_or_else(|_| "glovebox.db".into());
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--db" && i + 1 < args.len() {
+            db = args[i + 1].clone();
+            i += 2;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    (db, rest)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (db, args) = db_path(&args);
+    let store = match Store::open(&db) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("glovebox: {e}");
+            std::process::exit(1);
+        }
+    };
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
+    let result: Result<String> = match cmd {
+        "seed" => store.seed_sample().map(|_| "sample seeded".into()),
+        "route" => {
+            let task = args[1..].join(" ");
+            store
+                .route(&task)
+                .map(|r| serde_json::to_string_pretty(&r).unwrap())
+        }
+        "list" => Ok(serde_json::to_string_pretty(&json!({
+            "mcps": store.list_mcps().unwrap_or_default(),
+            "skills": store.list_skills().unwrap_or_default()
+                .iter().map(|s| json!({"id":s.id,"name":s.name,"status":s.status,"tags":s.tags,"triggers":s.triggers}))
+                .collect::<Vec<_>>(),
+            "bindings": store.list_bindings().unwrap_or_default(),
+            "proposals": store.list_proposals(true).unwrap_or_default(),
+        }))
+        .unwrap()),
+        "add-mcp" => {
+            if args.len() < 3 {
+                Err(Error::Msg("usage: add-mcp <name> <command...> [--tags a,b]".into()))
+            } else {
+                let mut tags: Vec<String> = Vec::new();
+                let mut command_parts: Vec<String> = Vec::new();
+                let mut i = 2;
+                while i < args.len() {
+                    if args[i] == "--tags" && i + 1 < args.len() {
+                        tags = args[i + 1].split(',').map(|s| s.trim().to_string()).collect();
+                        i += 2;
+                    } else {
+                        command_parts.push(args[i].clone());
+                        i += 1;
+                    }
+                }
+                store
+                    .add_mcp(&args[1], "stdio", &command_parts.join(" "), &tags, Status::Trial)
+                    .map(|id| format!("mcp {id} added as trial; run `probe {id}` to verify"))
+            }
+        }
+        "probe" => {
+            let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            store
+                .probe_and_record(id, Duration::from_secs(15))
+                .map(|p| serde_json::to_string_pretty(&p).unwrap())
+        }
+        "ingest-skill" => {
+            let path = args.get(1).cloned().unwrap_or_default();
+            match std::fs::read_to_string(&path) {
+                Ok(text) => parse_skill_md(&text, "manual").and_then(|s| {
+                    let id = store.ingest_skill(&s)?;
+                    let report = store.check_skill(id)?;
+                    Ok(serde_json::to_string_pretty(&report).unwrap())
+                }),
+                Err(e) => Err(Error::Io(e)),
+            }
+        }
+        "approve-skill" => {
+            let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            store.approve_skill(id).map(|_| format!("skill {id} approved -> trial"))
+        }
+        "approve-proposal" => {
+            let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            store.approve_proposal(id)
+        }
+        "reject-proposal" => {
+            let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            store.reject_proposal(id).map(|_| format!("proposal {id} rejected"))
+        }
+        "proposals" => store
+            .list_proposals(true)
+            .map(|p| serde_json::to_string_pretty(&p).unwrap()),
+        "mcp" => {
+            run_mcp_server(&store);
+            return;
+        }
+        _ => Ok("glovebox commands: seed | route <task> | list | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | mcp".into()),
+    };
+    match result {
+        Ok(out) => println!("{out}"),
+        Err(e) => {
+            eprintln!("glovebox: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+// ------------------------------------------------------- workbench MCP
+//
+// The workbench's own MCP server. Host agents (DSH, Claude Code, ...)
+// connect here to route tasks, report checkpoints and outcomes, submit
+// experience drafts and propose adding MCP servers. Agents have no
+// direct ingestion power: proposals and drafts wait for user approval
+// in the workbench.
+
+fn tool_defs() -> Value {
+    json!([
+        {"name":"route_task","description":"Route a task to ranked (MCP, skill) combinations: bound skills first, same-tag, adjacent-tag exploration. Returns candidates with scores and reasons.",
+         "inputSchema":{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}},
+        {"name":"report_outcome","description":"Report a finished run as evidence; updates the (MCP, skill) combination success rate.",
+         "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"mcp_id":{"type":"integer"},"skill_id":{"type":"integer"},"tier":{"type":"integer"},"success":{"type":"boolean"},"detail":{"type":"string"}},"required":["task","mcp_id","skill_id","success"]}},
+        {"name":"report_checkpoint","description":"Report an execution checkpoint for the workbench glass view.",
+         "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"step":{"type":"string"},"status":{"type":"string"}},"required":["task","step","status"]}},
+        {"name":"submit_skill_draft","description":"Submit an experience draft (SKILL.md) after a successful run. Enters ingestion; user approval required before it can route.",
+         "inputSchema":{"type":"object","properties":{"skill_md":{"type":"string"},"reason":{"type":"string"}},"required":["skill_md"]}},
+        {"name":"propose_add_mcp","description":"Propose adding an MCP server. AI may propose, never add: the user approves in the workbench.",
+         "inputSchema":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"reason":{"type":"string"}},"required":["name","command","reason"]}},
+        {"name":"list_library","description":"List MCP servers, skills, bindings and pending proposals.",
+         "inputSchema":{"type":"object","properties":{}}}
+    ])
+}
+
+fn call_tool(store: &Store, name: &str, args: &Value) -> std::result::Result<Value, String> {
+    let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
+    match name {
+        "route_task" => store
+            .route(&s("task"))
+            .map(|r| serde_json::to_value(r).unwrap())
+            .map_err(|e| e.to_string()),
+        "report_outcome" => store
+            .record_outcome(
+                &s("task"),
+                args["mcp_id"].as_i64().unwrap_or(0),
+                args["skill_id"].as_i64().unwrap_or(0),
+                args["tier"].as_i64().unwrap_or(1),
+                args["success"].as_bool().unwrap_or(false),
+                &s("detail"),
+            )
+            .map(|id| json!({"evidence_id": id}))
+            .map_err(|e| e.to_string()),
+        "report_checkpoint" => {
+            Ok(json!({"recorded": true, "step": s("step"), "status": s("status")}))
+        }
+        "submit_skill_draft" => store
+            .propose(
+                "skill_draft",
+                "experience draft",
+                &s("skill_md"),
+                &s("reason"),
+            )
+            .map(|id| json!({"proposal_id": id, "status": "pending user approval"}))
+            .map_err(|e| e.to_string()),
+        "propose_add_mcp" => {
+            let payload = json!({
+                "name": s("name"), "transport": "stdio", "command": s("command"),
+                "tags": args["tags"].clone()
+            });
+            store
+                .propose("add_mcp", &s("name"), &payload.to_string(), &s("reason"))
+                .map(|id| json!({"proposal_id": id, "status": "pending user approval"}))
+                .map_err(|e| e.to_string())
+        }
+        "list_library" => Ok(json!({
+            "mcps": store.list_mcps().map_err(|e| e.to_string())?,
+            "skills": store.list_skills().map_err(|e| e.to_string())?
+                .iter().map(|x| json!({"id":x.id,"name":x.name,"status":x.status,"tags":x.tags,"triggers":x.triggers}))
+                .collect::<Vec<_>>(),
+            "bindings": store.list_bindings().map_err(|e| e.to_string())?,
+            "pending_proposals": store.list_proposals(true).map_err(|e| e.to_string())?,
+        })),
+        other => Err(format!("unknown tool {other}")),
+    }
+}
+
+fn run_mcp_server(store: &Store) {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(l) if !l.trim().is_empty() => l,
+            _ => continue,
+        };
+        let req: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let id = req["id"].clone();
+        let method = req["method"].as_str().unwrap_or("");
+        let resp: Option<Value> = match method {
+            "initialize" => Some(json!({"jsonrpc":"2.0","id":id,"result":{
+                "protocolVersion":"2024-11-05","capabilities":{"tools":{}},
+                "serverInfo":{"name":"glovebox","version":"0.1.0"}}})),
+            "notifications/initialized" => None,
+            "tools/list" => Some(json!({"jsonrpc":"2.0","id":id,"result":{"tools":tool_defs()}})),
+            "tools/call" => {
+                let name = req["params"]["name"].as_str().unwrap_or("");
+                let args = &req["params"]["arguments"];
+                match call_tool(store, name, args) {
+                    Ok(v) => Some(json!({"jsonrpc":"2.0","id":id,"result":{
+                        "content":[{"type":"text","text":v.to_string()}],"isError":false}})),
+                    Err(e) => Some(json!({"jsonrpc":"2.0","id":id,"result":{
+                        "content":[{"type":"text","text":e}],"isError":true}})),
+                }
+            }
+            "ping" => Some(json!({"jsonrpc":"2.0","id":id,"result":{}})),
+            _ => Some(
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}}),
+            ),
+        };
+        if let Some(r) = resp {
+            let _ = writeln!(stdout, "{r}");
+            let _ = stdout.flush();
+        }
+    }
+}
