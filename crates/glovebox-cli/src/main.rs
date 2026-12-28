@@ -48,6 +48,9 @@ fn main() {
         "seed-reverse" => store
             .seed_reverse_catalog()
             .map(|(m, s)| format!("reverse catalog seeded: {m} MCP (trial, unprobed), {s} new manuals")),
+        "seed-wudi" => store
+            .seed_wudi_catalog()
+            .map(|(safe, iso)| format!("wudi catalog seeded: {safe} new safe manuals (trial, bound), {iso} new isolated registrations (rejected, unroutable)")),
         "run" => {
             let task = args[1..].join(" ");
             store.start_run(&task).map(|r| serde_json::to_string_pretty(&r).unwrap())
@@ -94,6 +97,20 @@ fn main() {
         "trajectory" => {
             let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             store.run_trajectory(id)
+        }
+        "doctor" => store.doctor().map(|r| serde_json::to_string_pretty(&r).unwrap()),
+        "skill" => {
+            // skill <id> [--budget N] [query...]
+            let id: i64 = args.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let mut budget = DEFAULT_SKILL_BUDGET; let mut query = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--budget" && i + 1 < args.len() {
+                    budget = args[i + 1].parse().unwrap_or(DEFAULT_SKILL_BUDGET); i += 2;
+                } else { query.push(args[i].clone()); i += 1; }
+            }
+            store.load_skill_sections(id, budget, &query.join(" "))
+                .map(|r| serde_json::to_string_pretty(&r).unwrap())
         }
         "route" => {
             let task = args[1..].join(" ");
@@ -189,7 +206,7 @@ fn main() {
             run_mcp_server(&store);
             return;
         }
-        _ => Ok("glovebox commands: seed | seed-reverse | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | mcp".into()),
+        _ => Ok("glovebox commands: seed | seed-reverse | seed-wudi | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | doctor | skill <id> [--budget N] [query] | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | mcp".into()),
     };
     match result {
         Ok(out) => println!("{out}"),
@@ -228,6 +245,10 @@ fn tool_defs() -> Value {
          "inputSchema":{"type":"object","properties":{"skill_md":{"type":"string"},"reason":{"type":"string"}},"required":["skill_md"]}},
         {"name":"propose_add_mcp","description":"Propose adding an MCP server. AI may propose, never add: the user approves in the workbench.",
          "inputSchema":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"reason":{"type":"string"}},"required":["name","command","reason"]}},
+        {"name":"load_skill","description":"Load a manual by sections within a token budget; query-matching sections first, omitted headings listed.",
+         "inputSchema":{"type":"object","properties":{"skill_id":{"type":"integer"},"budget_tokens":{"type":"integer"},"query":{"type":"string"}},"required":["skill_id"]}},
+        {"name":"doctor","description":"Registry self-check: counts, orphan bindings, unroutable manuals, active MCPs without tools.",
+         "inputSchema":{"type":"object","properties":{}}},
         {"name":"list_library","description":"List MCP servers, skills, bindings and pending proposals.",
          "inputSchema":{"type":"object","properties":{}}}
     ])
@@ -287,6 +308,12 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> std::result::Result<Val
                 .map(|id| json!({"proposal_id": id, "status": "pending user approval"}))
                 .map_err(|e| e.to_string())
         }
+        "load_skill" => store.load_skill_sections(
+            args["skill_id"].as_i64().unwrap_or(0),
+            args["budget_tokens"].as_u64().unwrap_or(DEFAULT_SKILL_BUDGET as u64) as usize,
+            &s("query")).map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
+        "doctor" => store.doctor()
+            .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
         "list_library" => Ok(json!({
             "mcps": store.list_mcps().map_err(|e| e.to_string())?,
             "skills": store.list_skills().map_err(|e| e.to_string())?

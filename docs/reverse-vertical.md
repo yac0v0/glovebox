@@ -24,10 +24,10 @@
 |---|---|---|
 | 逆向10本实战包 | re-mindset/re-playbook/native-license/dotnet/engine-asset/mobile-data/protocol/vmprotect/wasm-jsvmp/web-js | 全部蒸馏入库，质量最高 |
 | 精选7本（3包重复+1包内含） | 去混淆/VM字节码/反调试/UPX/通用逆向/保护绕过/dotnet-dnspy | 去重蒸馏入库 |
-| 无敌逆向渗透skills（801文件/74本） | asm-analysis/ida-reverse/apk-reverse/CTF编排等，含 .ps1/.py/.bat 脚本与 keystore | 只登记目录未整包入库；脚本未执行，入库须逐本过安全扫+人工审核 |
+| 无敌逆向渗透skills（801条目/实数73本） | asm-analysis/ida-reverse/apk-reverse/CTF编排等，含 .ps1/.py/.bat 脚本与 keystore | 2026-12-28 逐本安全扫完成：53本蒸馏入库、20本隔离登记（`glovebox seed-wudi`），见 docs/wudi-pack-audit-2026-12-28.md |
 | src-hunter（3204文件） | SRC/众测五阶段+19攻击类+字典 | 蒸馏为渗透相邻探路手册 1 本 |
 | 光头强65技能包 | 多为办公/红队 artex 系列，含 rea/binary-emulation | 非逆向垂直，暂不入库 |
-| 逆向skills.rar | RAR5，本机无解压工具 | 未解，待用户转 zip 或装 unrar 后审查 |
+| 逆向skills.rar（592条目/9本） | akamai/captcha/iv8/trace/wechat小程序等，含大量脚本与 .git | libarchive 只读审查完成：1本蒸馏入库、8本隔离登记，同上证据文档 |
 
 危险信号说明：md 内 curl/base64/password 等多为逆向语境词，非恶意载荷；真正的风险面是无敌包里的可执行脚本与 keystore，已隔离未跑。路径穿越检查 0 命中。
 

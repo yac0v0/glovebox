@@ -431,3 +431,52 @@ fn reverse_route_covers_webassembly_radare2_and_generic_fallback() {
         assert!(bindings.iter().any(|b| b.mcp_id == m.id), "orphan MCP {}", m.name);
     }
 }
+
+#[test]
+fn wudi_catalog_safe_bound_isolated_unroutable() {
+    let store = Store::open_memory().unwrap();
+    let (safe, iso) = store.seed_wudi_catalog().unwrap();
+    assert_eq!((safe, iso), (54, 28));
+    // Idempotent re-seed.
+    assert_eq!(store.seed_wudi_catalog().unwrap(), (0, 0));
+    let skills = store.list_skills().unwrap();
+    let isolated: Vec<_> = skills.iter().filter(|s| s.name.starts_with("【隔离】")).collect();
+    assert_eq!(isolated.len(), 28);
+    assert!(isolated.iter().all(|s| s.status == glovebox_core::Status::Rejected));
+    // Safe CTF manual routes; isolated game-cheat manual never does,
+    // even when the task names it directly.
+    let route = store.route("ctf lsass ticket material 票据").unwrap();
+    assert!(route.candidates.iter().any(|c| c.skill_name.contains("LSASS")), "candidates: {:?}", route.candidates.iter().map(|c| &c.skill_name).collect::<Vec<_>>());
+    let route2 = store.route("game-hacking 外挂透视自瞄").unwrap();
+    assert!(route2.candidates.iter().all(|c| !c.skill_name.contains("隔离")));
+}
+
+#[test]
+fn section_loading_budget_doctor_route_explanation() {
+    let store = Store::open_memory().unwrap();
+    store.seed_reverse_catalog().unwrap();
+    store.seed_wudi_catalog().unwrap();
+    let skills = store.list_skills().unwrap();
+    let target = skills.iter().find(|s| s.body.contains('#')).unwrap();
+    let load = store.load_skill_sections(target.id, 30, "").unwrap();
+    assert!(load.used_tokens <= 30, "used {}", load.used_tokens);
+    assert!(load.total_tokens >= load.used_tokens);
+    if load.total_tokens > 30 { assert!(load.truncated); assert!(!load.omitted_headings.is_empty()); }
+    let full = store.load_skill_sections(target.id, 1_000_000, "").unwrap();
+    assert!(!full.truncated);
+    assert_eq!(full.used_tokens, full.total_tokens);
+    // split/estimate sanity
+    let secs = split_sections("intro text\n# A\nhello world\n# B\n中文中文");
+    assert_eq!(secs.len(), 3);
+    assert!(estimate_tokens("中文中文") >= 4);
+    // doctor
+    let d = store.doctor().unwrap();
+    assert!(d.ok, "problems {:?}", d.problems);
+    assert_eq!(d.skills_isolated, 28);
+    assert!(d.bindings > 0);
+    // route explanation: dropped lists isolated manuals, budget set
+    let r = store.route("安卓 apk 逆向 jadx").unwrap();
+    assert!(!r.candidates.is_empty());
+    assert!(r.dropped.iter().any(|x| x.reason.contains("不可路由")), "dropped {:?}", r.dropped.len());
+    assert!(r.top_manual_budget_tokens > 0 && r.top_manual_budget_tokens <= DEFAULT_SKILL_BUDGET);
+}

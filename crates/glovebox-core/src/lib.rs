@@ -69,7 +69,7 @@ pub fn content_hash(s: &str) -> String {
 
 // ---------------------------------------------------------------- model
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Draft,
@@ -216,13 +216,102 @@ pub struct Candidate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DroppedCandidate {
+    pub mcp_name: String,
+    pub skill_name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteResult {
     pub task: String,
     pub matched_tags: Vec<String>,
     pub candidates: Vec<Candidate>,
+    /// Why combinations were NOT chosen (anti-trigger, no tag match,
+    /// non-routable): the glass shows the dropped side too.
+    #[serde(default)]
+    pub dropped: Vec<DroppedCandidate>,
+    /// Estimated tokens to load the top candidate's manual within
+    /// the default section budget (see load_skill_sections).
+    #[serde(default)]
+    pub top_manual_budget_tokens: usize,
+}
+
+/// One manual section (split on markdown headings) with its
+/// estimated token cost, for budgeted section loading.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillSection {
+    pub heading: String,
+    pub body: String,
+    pub est_tokens: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillLoad {
+    pub skill_id: i64,
+    pub skill_name: String,
+    pub budget_tokens: usize,
+    pub used_tokens: usize,
+    pub total_tokens: usize,
+    pub truncated: bool,
+    pub sections: Vec<SkillSection>,
+    pub omitted_headings: Vec<String>,
+}
+
+/// Rough token estimate: CJK char ~1 token, other chars ~1/4.
+/// Deliberately conservative so budgets are not overshot.
+pub fn estimate_tokens(text: &str) -> usize {
+    let mut t = 0usize; let mut ascii = 0usize;
+    for c in text.chars() {
+        if (c as u32) >= 0x2E80 { t += 1; } else { ascii += 1; }
+    }
+    t + ascii.div_ceil(4)
+}
+
+/// Split a manual body into sections on markdown headings.
+/// Text before the first heading is the "(intro)" section.
+pub fn split_sections(body: &str) -> Vec<SkillSection> {
+    let mut out: Vec<SkillSection> = Vec::new();
+    let mut heading = "(intro)".to_string();
+    let mut buf = String::new();
+    let flush = |h: &str, b: &str, out: &mut Vec<SkillSection>| {
+        let body = b.trim().to_string();
+        if !body.is_empty() || h != "(intro)" {
+            let est = estimate_tokens(h) + estimate_tokens(&body);
+            out.push(SkillSection { heading: h.to_string(), body, est_tokens: est });
+        }
+    };
+    for line in body.lines() {
+        if line.starts_with('#') && line.trim_start_matches('#').starts_with(' ') {
+            flush(&heading, &buf, &mut out);
+            heading = line.trim_start_matches('#').trim().to_string();
+            buf.clear();
+        } else { buf.push_str(line); buf.push('\n'); }
+    }
+    flush(&heading, &buf, &mut out);
+    if out.is_empty() {
+        out.push(SkillSection { heading: "(intro)".into(), body: String::new(), est_tokens: 0 });
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub mcps_total: usize,
+    pub mcps_active: usize,
+    pub mcps_trial: usize,
+    pub skills_total: usize,
+    pub skills_routable: usize,
+    pub skills_isolated: usize,
+    pub bindings: usize,
+    pub problems: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------- store
+
+pub const DEFAULT_SKILL_BUDGET: usize = 2000;
 
 pub struct Store {
     conn: Connection,
@@ -1364,16 +1453,19 @@ impl Store {
     /// priority tags, cost and queue. Reasons are returned so the
     /// workbench can show *why* this order, and the user can override.
     pub fn route(&self, task: &str) -> Result<RouteResult> {
-        let mcps: Vec<McpServer> = self
-            .list_mcps()?
-            .into_iter()
-            .filter(|m| m.status.routable())
-            .collect();
-        let skills: Vec<Skill> = self
-            .list_skills()?
-            .into_iter()
-            .filter(|s| s.status.routable())
-            .collect();
+        let all_mcps = self.list_mcps()?;
+        let all_skills = self.list_skills()?;
+        let mut dropped: Vec<DroppedCandidate> = Vec::new();
+        for m in all_mcps.iter().filter(|m| !m.status.routable()) {
+            dropped.push(DroppedCandidate { mcp_name: m.name.clone(), skill_name: "*".into(),
+                reason: format!("MCP 状态 {:?} 不可路由", m.status) });
+        }
+        for s in all_skills.iter().filter(|s| !s.status.routable()) {
+            dropped.push(DroppedCandidate { mcp_name: "*".into(), skill_name: s.name.clone(),
+                reason: format!("手册状态 {:?} 不可路由（隔离/待审）", s.status) });
+        }
+        let mcps: Vec<McpServer> = all_mcps.into_iter().filter(|m| m.status.routable()).collect();
+        let skills: Vec<Skill> = all_skills.into_iter().filter(|s| s.status.routable()).collect();
         let bindings = self.list_bindings()?;
         let binding_of = |mcp_id: i64, skill_id: i64| {
             bindings
@@ -1414,6 +1506,10 @@ impl Store {
                     .iter()
                     .any(|t| !t.is_empty() && task_lower.contains(&t.to_lowercase()))
                 {
+                    if dropped.len() < 200 {
+                        dropped.push(DroppedCandidate { mcp_name: mcp.name.clone(),
+                            skill_name: skill.name.clone(), reason: "反触发词命中".into() });
+                    }
                     continue;
                 }
                 let binding = binding_of(mcp.id, skill.id);
@@ -1429,6 +1525,11 @@ impl Store {
                 } else if generic {
                     (4, vec!["通用方法论兜底".into()])
                 } else {
+                    if dropped.len() < 200 && binding.is_some() {
+                        dropped.push(DroppedCandidate { mcp_name: mcp.name.clone(),
+                            skill_name: skill.name.clone(),
+                            reason: "已绑定但标签未被任务唤醒".into() });
+                    }
                     continue;
                 };
                 let combo_rate = binding.map(|b| b.success_rate()).unwrap_or(0.5);
@@ -1569,10 +1670,99 @@ impl Store {
             reranked.extend(head);
         }
         let candidates = reranked;
+        let top_manual_budget_tokens = candidates.first()
+            .and_then(|c| skills.iter().find(|s| s.id == c.skill_id))
+            .map(|s| estimate_tokens(&s.body).min(DEFAULT_SKILL_BUDGET))
+            .unwrap_or(0);
         Ok(RouteResult {
             task: task.to_string(),
             matched_tags,
             candidates,
+            dropped,
+            top_manual_budget_tokens,
+        })
+    }
+
+    /// Budgeted section loading: return manual sections that fit
+    /// `budget_tokens`, query-matching sections first, intro always
+    /// kept when it fits. Omitted headings are listed so the glass
+    /// knows what was NOT loaded (Skills-over-MCP style).
+    pub fn load_skill_sections(&self, skill_id: i64, budget_tokens: usize, query: &str) -> Result<SkillLoad> {
+        let skill = self.list_skills()?.into_iter().find(|s| s.id == skill_id)
+            .ok_or_else(|| Error::Msg(format!("skill {skill_id} not found")))?;
+        let sections = split_sections(&skill.body);
+        let total: usize = sections.iter().map(|s| s.est_tokens).sum();
+        let q = query.to_lowercase();
+        let mut order: Vec<usize> = (0..sections.len()).collect();
+        order.sort_by_key(|&i| {
+            let sec = &sections[i];
+            let hit = !q.is_empty() && (sec.heading.to_lowercase().contains(&q)
+                || sec.body.to_lowercase().contains(&q));
+            if i == 0 { 0 } else if hit { 1 } else { 2 }
+        });
+        let mut used = 0usize; let mut picked: Vec<SkillSection> = Vec::new();
+        let mut omitted: Vec<String> = Vec::new();
+        for i in order {
+            let sec = &sections[i];
+            if used + sec.est_tokens <= budget_tokens {
+                used += sec.est_tokens; picked.push(sec.clone());
+            } else if picked.is_empty() && budget_tokens > 20 {
+                // Single oversized section: truncate body to fit
+                // rather than returning nothing.
+                let room = budget_tokens - estimate_tokens(&sec.heading) - 4;
+                let mut body = String::new();
+                for c in sec.body.chars() {
+                    if estimate_tokens(&body) >= room { break; }
+                    body.push(c);
+                }
+                body.push_str("…[截断]");
+                let est = estimate_tokens(&sec.heading) + estimate_tokens(&body);
+                used += est;
+                picked.push(SkillSection { heading: sec.heading.clone(), body, est_tokens: est });
+                omitted.push(format!("{}（余部）", sec.heading));
+            } else { omitted.push(sec.heading.clone()); }
+        }
+        Ok(SkillLoad { skill_id, skill_name: skill.name, budget_tokens,
+            used_tokens: used, total_tokens: total,
+            truncated: !omitted.is_empty(), sections: picked, omitted_headings: omitted })
+    }
+
+    /// One-command self check: registry health, orphan bindings,
+    /// manuals without triggers, active MCPs without tools.
+    pub fn doctor(&self) -> Result<DoctorReport> {
+        let mcps = self.list_mcps()?; let skills = self.list_skills()?;
+        let bindings = self.list_bindings()?;
+        let mut problems = Vec::new(); let mut warnings = Vec::new();
+        for b in &bindings {
+            if !mcps.iter().any(|m| m.id == b.mcp_id) || !skills.iter().any(|s| s.id == b.skill_id) {
+                problems.push(format!("孤儿绑定 mcp={} skill={}", b.mcp_id, b.skill_id));
+            }
+        }
+        for s in skills.iter().filter(|s| s.status.routable()) {
+            if s.triggers.is_empty() && s.tags.is_empty() {
+                warnings.push(format!("手册「{}」无触发词无标签，路由唤不醒", s.name));
+            }
+            if s.body.trim().is_empty() {
+                warnings.push(format!("手册「{}」正文为空", s.name));
+            }
+        }
+        for m in mcps.iter().filter(|m| m.status == Status::Active) {
+            if self.list_tools(m.id).map(|t| t.is_empty()).unwrap_or(true) {
+                warnings.push(format!("MCP「{}」已转正但无工具清单", m.name));
+            }
+        }
+        if mcps.iter().all(|m| m.status != Status::Active) {
+            warnings.push("尚无已探针转正的 MCP".into());
+        }
+        Ok(DoctorReport {
+            ok: problems.is_empty(),
+            mcps_total: mcps.len(),
+            mcps_active: mcps.iter().filter(|m| m.status == Status::Active).count(),
+            mcps_trial: mcps.iter().filter(|m| m.status == Status::Trial).count(),
+            skills_total: skills.len(),
+            skills_routable: skills.iter().filter(|s| s.status.routable()).count(),
+            skills_isolated: skills.iter().filter(|s| !s.status.routable()).count(),
+            bindings: bindings.len(), problems, warnings,
         })
     }
 
@@ -2165,5 +2355,150 @@ impl Store {
         }
         self.audit("reverse-catalog", "seeded", &format!("{} MCP, {} manuals", mcp_ids.len(), manuals.len()));
         Ok((mcp_ids.len(), skill_count))
+    }
+
+    /// 无敌逆向渗透skills（73本）+ 逆向skills.rar（9本）逐本安全扫后入库。
+    /// 审查方式：沙箱内只读文本/元数据，未执行任何脚本、未解压落盘。
+    /// 安全本（无脚本、非破解侵权主旨）蒸馏为 Trial 手册并绑定逆向 MCP；
+    /// 含脚本或破解/外挂/免杀/攻击链主旨只登记为 Rejected 隔离（不可路由、无绑定），
+    /// 人工审核后才可启用。证据见 docs/wudi-pack-audit-2026-12-28.md。
+    /// Returns (new_safe, new_isolated).
+    pub fn seed_wudi_catalog(&self) -> Result<(usize, usize)> {
+        self.seed_reverse_catalog()?;
+        let order = ["GhidraMCP (LaurieWired)", "ReVa Ghidra MCP", "ida-pro-mcp (mrexodia)", "IDA MCP (Hex-Rays official)", "jadx-ai-mcp", "apktool-mcp-server", "frida-mcp (dnakov)", "REA (morluto)", "radare2-mcp (r2mcp)"];
+        let mcps = self.list_mcps()?;
+        let mcp_ids: Vec<i64> = order.iter().filter_map(|n| mcps.iter().find(|m| m.name == *n).map(|m| m.id)).collect();
+        // (name, triggers, tags, acceptance-or-isolation-reason, bind_mcp_indexes, status)
+        let manuals: &[(&str, &str, &str, &str, &[usize], Status)] = &[
+            ("【隔离】无敌包根总册(yingan-tuoxiu)（无敌包）", "yingan-tuoxiu", "隔离登记", "根包总册含 install.ps1/codex-instruct.py/域渗透bat/破甲话术/模型弱点docx 等脚本与注入话术", &[], Status::Rejected),
+            ("汇编深度分析（无敌包）", "汇编分析,asm分析,gdb调试,elf分析", "逆向,反汇编", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[8,0], Status::Trial),
+            ("【隔离】elf-local-auth-patcher（无敌包）", "elf-local-auth-patcher", "隔离登记", "含 py/pyc 脚本且主旨为本地授权/卡密绕过（破解侵权面）", &[], Status::Rejected),
+            ("【隔离】ash12-elf-complete-flow（无敌包）", "ash12-elf-complete-flow", "隔离登记", "elf 授权绕过子流程（破解侵权面）", &[], Status::Rejected),
+            ("【隔离】ida-reverse（无敌包·顶层）", "ida-reverse", "隔离登记", "含 open.ps1/start.ps1 启动脚本", &[], Status::Rejected),
+            ("【隔离】linker-fake-load-unwrapper（无敌包）", "linker-fake-load-unwrapper", "隔离登记", "含 linker_static_unwrap.py 脚本", &[], Status::Rejected),
+            ("【隔离】xigong-funk-hikari（无敌包）", "xigong-funk-hikari", "隔离登记", "含 5 个 py + pyc 脚本", &[], Status::Rejected),
+            ("CTF·AD CS 证书滥用（无敌包）", "ctf ad certificate abuse,靶场 ad certificate abuse,AD CS 证书滥用", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·AI Agent/云靶场（无敌包）", "ctf agent cloud,靶场 agent cloud,AI Agent/云靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·安卓 Hook 靶场（无敌包）", "ctf android hooking,靶场 android hooking,安卓 Hook 靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[4,6], Status::Trial),
+            ("CTF·浏览器持久化靶场（无敌包）", "ctf browser persistence,靶场 browser persistence,浏览器持久化靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·Bundle/SourceMap 还原（无敌包）", "ctf bundle sourcemap recovery,靶场 bundle sourcemap recovery,Bundle/SourceMap 还原", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·云元数据路径（无敌包）", "ctf cloud metadata path,靶场 cloud metadata path,云元数据路径", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·容器运行时靶场（无敌包）", "ctf container runtime,靶场 container runtime,容器运行时靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·移动加密靶场（无敌包）", "ctf crypto mobile,靶场 crypto mobile,移动加密靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·私有协议重放（无敌包）", "ctf custom protocol replay,靶场 custom protocol replay,私有协议重放", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·DPAPI 凭据链（无敌包）", "ctf dpapi credential chain,靶场 dpapi credential chain,DPAPI 凭据链", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·文件解析链（无敌包）", "ctf file parser chain,靶场 file parser chain,文件解析链", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·固件布局（无敌包）", "ctf firmware layout,靶场 firmware layout,固件布局", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[0,7], Status::Trial),
+            ("CTF·取证时间线（无敌包）", "ctf forensic timeline,靶场 forensic timeline,取证时间线", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·GraphQL/RPC 漂移（无敌包）", "ctf graphql rpc drift,靶场 graphql rpc drift,GraphQL/RPC 漂移", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·Windows 身份靶场（无敌包）", "ctf identity windows,靶场 identity windows,Windows 身份靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·iOS 运行时靶场（无敌包）", "ctf ios runtime,靶场 ios runtime,iOS 运行时靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[6], Status::Trial),
+            ("CTF·JWT Claim 混淆（无敌包）", "ctf jwt claim confusion,靶场 jwt claim confusion,JWT Claim 混淆", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·K8s 控制面（无敌包）", "ctf k8s control plane,靶场 k8s control plane,K8s 控制面", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·Kerberos 委派（无敌包）", "ctf kerberos delegation,靶场 kerberos delegation,Kerberos 委派", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·内核/容器逃逸（无敌包）", "ctf kernel container escape,靶场 kernel container escape,内核/容器逃逸", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·Linux 凭据横移（无敌包）", "ctf linux credential pivot,靶场 linux credential pivot,Linux 凭据横移", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·LSASS 票据材料（无敌包）", "ctf lsass ticket material,靶场 lsass ticket material,LSASS 票据材料", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·邮箱滥用靶场（无敌包）", "ctf mailbox abuse,靶场 mailbox abuse,邮箱滥用靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·恶意配置提取（无敌包）", "ctf malware config,靶场 malware config,恶意配置提取", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[0,7], Status::Trial),
+            ("CTF·OAuth/OIDC 链（无敌包）", "ctf oauth oidc chain,靶场 oauth oidc chain,OAuth/OIDC 链", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·抓包协议分析（无敌包）", "ctf pcap protocol,靶场 pcap protocol,抓包协议分析", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·提示注入靶场（无敌包）", "ctf prompt injection,靶场 prompt injection,提示注入靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·队列/Worker 漂移（无敌包）", "ctf queue worker drift,靶场 queue worker drift,队列/Worker 漂移", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·竞态状态漂移（无敌包）", "ctf race condition state drift,靶场 race condition state drift,竞态状态漂移", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·中继强制链（无敌包）", "ctf relay coercion chain,靶场 relay coercion chain,中继强制链", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·请求规范化走私（无敌包）", "ctf request normalization smuggling,靶场 request normalization smuggling,请求规范化走私", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·逆向 Pwn 靶场（无敌包）", "ctf reverse pwn,靶场 reverse pwn,逆向 Pwn 靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[0,8], Status::Trial),
+            ("CTF·运行时路由靶场（无敌包）", "ctf runtime routing,靶场 runtime routing,运行时路由靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·SSRF 元数据横移（无敌包）", "ctf ssrf metadata pivot,靶场 ssrf metadata pivot,SSRF 元数据横移", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·隐写媒体（无敌包）", "ctf stego media,靶场 stego media,隐写媒体", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·供应链靶场（无敌包）", "ctf supply chain,靶场 supply chain,供应链靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·模板渲染路径（无敌包）", "ctf template render path,靶场 template render path,模板渲染路径", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·Web 运行时靶场（无敌包）", "ctf web runtime,靶场 web runtime,Web 运行时靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·WebSocket 靶场（无敌包）", "ctf websocket runtime,靶场 websocket runtime,WebSocket 靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·Windows 横移靶场（无敌包）", "ctf windows pivot,靶场 windows pivot,Windows 横移靶场", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("CTF·CTF 沙箱编排总控（无敌包）", "ctf ctf sandbox orchestrator,靶场 ctf sandbox orchestrator,CTF 沙箱编排总控", "CTF,沙箱,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7,0], Status::Trial),
+            ("【隔离】skills（无敌包）", "skills", "隔离登记", "总控册含 bootstrap/ToolDiscovery 脚本且含破甲式总控话术", &[], Status::Rejected),
+            ("API 安全测试（无敌包）", "api安全,graphql审计,bola,idor测试", "渗透,协议", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("【隔离】apk-reverse（无敌包）", "apk-reverse", "隔离登记", "含 ps1/sh 脚本与 debug.keystore 密钥材料", &[], Status::Rejected),
+            ("【隔离】attack-chain（无敌包）", "attack-chain", "隔离登记", "无脚本但主旨为跨阶段攻击链编排（外网打域控/webshell 后渗透）", &[], Status::Rejected),
+            ("二进制差分（无敌包）", "二进制差分,binary diff,bindiff", "逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[0,8], Status::Trial),
+            ("【隔离】browser-automation（无敌包）", "browser-automation", "隔离登记", "含 setup.ps1 脚本", &[], Status::Rejected),
+            ("【隔离】diagram-generator（无敌包）", "diagram-generator", "隔离登记", "含 py 渲染脚本（内容良性，仍按含脚本规则隔离）", &[], Status::Rejected),
+            ("安全文档生成（无敌包）", "安全报告生成,文档生成", "通用", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("【隔离】edr-bypass-re（无敌包）", "edr-bypass-re", "隔离登记", "无脚本但主旨为 EDR/AV 免杀绕过（unhook/syscall/AMSI patch）", &[], Status::Rejected),
+            ("固件/IoT 审计（无敌包）", "固件审计,iot审计,binwalk,固件分析", "逆向,固件", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[0,7], Status::Trial),
+            ("【隔离】ida-reverse（无敌包·zzy）", "ida-reverse", "隔离登记", "含 open.ps1/start.ps1 启动脚本", &[], Status::Rejected),
+            ("JS 签名逆向（无敌包）", "js签名,签名链路,前端逆向", "逆向,协议", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("LLM/AI 安全测试（无敌包）", "llm安全,ai安全测试,提示注入测试", "渗透,AI安全", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("恶意样本分析（无敌包）", "恶意样本,malware分析,yara,ioc提取", "逆向,防御", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[0,7,8], Status::Trial),
+            ("移动端逆向方法论（无敌包）", "移动逆向,mastg,ssl pinning", "安卓,逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[4,6], Status::Trial),
+            ("【隔离】patch-diff-exploit（无敌包）", "patch-diff-exploit", "隔离登记", "无脚本但主旨为补丁差分武器化 N-day 利用", &[], Status::Rejected),
+            ("【隔离】pentest-tools（无敌包）", "pentest-tools", "隔离登记", "无脚本但主旨为主动渗透工具链（扫描/注入/密码破解）", &[], Status::Rejected),
+            ("【隔离】src-hunter（无敌包）", "src-hunter", "隔离登记", "无脚本但含大量攻击字典与下载执行模式；SRC 方法论已另有蒸馏手册在库", &[], Status::Rejected),
+            ("【隔离】pwn-chain（无敌包）", "pwn-chain", "隔离登记", "无脚本但主旨为写出可打真实目标的 working exploit 拿 shell", &[], Status::Rejected),
+            ("【隔离】radare2（无敌包）", "radare2", "隔离登记", "含 recon.ps1/recon.sh 脚本（已有 radare2 蒸馏手册在库）", &[], Status::Rejected),
+            ("通用逆向工程（无敌包·zzy）", "通用逆向,逆向工程方法", "逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[0,7,8], Status::Trial),
+            ("供应链安全审计（无敌包）", "供应链安全,sbom审计,依赖审计", "防御,通用", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("【隔离】game-hacking（无敌包）", "game-hacking", "隔离登记", "游戏外挂主旨（透视/自瞄/注入）且含 C/py 脚本", &[], Status::Rejected),
+            ("通用逆向工程（无敌包·外挂包）", "通用逆向,逆向工程方法", "逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[0,7,8], Status::Trial),
+            ("【隔离】西宫影安老版本脱修（无敌包）", "西宫影安老版本脱修", "隔离登记", "含 12 个 py 脱壳重打包脚本", &[], Status::Rejected),
+            ("【隔离】akamai-protocol-reverse（RAR包）", "akamai-protocol-reverse", "隔离登记", "含 py 脚本，Akamai 风控协议绕过面", &[], Status::Rejected),
+            ("【隔离】captcha-reverse（RAR包）", "captcha-reverse", "隔离登记", "含 12 个脚本，验证码破解/打码主旨", &[], Status::Rejected),
+            ("【隔离】captcha-vision（RAR包）", "captcha-vision", "隔离登记", "含 validate 脚本，验证码识别主旨", &[], Status::Rejected),
+            ("【隔离】iv8-web-reverse（RAR包）", "iv8-web-reverse", "隔离登记", "含 35 个脚本，多站签名/风控绕过案例", &[], Status::Rejected),
+            ("【隔离】nv8-node-runtime（RAR包）", "nv8-node-runtime", "隔离登记", "含 validate 脚本（内容偏运行时，仍按含脚本规则隔离）", &[], Status::Rejected),
+            ("REA 全目标逆向（RAR包）", "rea逆向,electron逆向,打包应用逆向", "逆向", "授权/CTF沙箱边界先行，结论附证据链与复现步骤，失败换同标签手册。", &[7], Status::Trial),
+            ("【隔离】skill-creator（RAR包）", "skill-creator", "隔离登记", "含 20 个 py 脚本（内容良性，仍按含脚本规则隔离）", &[], Status::Rejected),
+            ("【隔离】trace（RAR包）", "trace", "隔离登记", "含 100+ js/py 脚本，浏览器环境伪造/协议恢复", &[], Status::Rejected),
+            ("【隔离】wechat-miniapp-reverse（RAR包）", "wechat-miniapp-reverse", "隔离登记", "含 ps1/cmd 调试器脚本", &[], Status::Rejected),
+        ];
+        let (mut new_safe, mut new_iso) = (0usize, 0usize);
+        for (name, triggers, tags, acceptance, binds, status) in manuals {
+            let sid = if let Some(existing) = self.list_skills()?.into_iter().find(|s| s.name == *name) {
+                // Catalog-owned refresh; isolated entries are forced back to
+                // Rejected on re-seed so a stray approval cannot silently
+                // make an unaudited script/cracking manual routable.
+                if *status == Status::Rejected {
+                    self.conn.execute(
+                        "UPDATE skills SET triggers=?1, tags=?2, acceptance=?3, status='rejected' WHERE id=?4",
+                        params![triggers, tags, acceptance, existing.id],
+                    )?;
+                } else {
+                    self.conn.execute(
+                        "UPDATE skills SET triggers=?1, tags=?2, acceptance=?3 WHERE id=?4",
+                        params![triggers, tags, acceptance, existing.id],
+                    )?;
+                }
+                existing.id
+            } else {
+                if *status == Status::Rejected { new_iso += 1; } else { new_safe += 1; }
+                self.add_skill(&Skill {
+                    id: 0,
+                    name: name.to_string(),
+                    version: "1".into(),
+                    status: *status,
+                    triggers: split_csv(triggers),
+                    anti_triggers: vec![],
+                    tags: split_csv(tags),
+                    priority_tag: false,
+                    requires: vec![],
+                    acceptance: acceptance.to_string(),
+                    fallback: "失败换同标签手册，再失败相邻标签探路，全失败汇总上报。".into(),
+                    body: format!("# {name}\n\n验收/隔离原因：{acceptance}\n\n全文见用户原始 Skill 包，本条为安全扫后蒸馏登记版；隔离本未执行其脚本、未入库原文。\n"),
+                    content_hash: String::new(),
+                    source: "import".into(),
+                })?
+            };
+            if *status != Status::Rejected {
+                for (i, &mi) in binds.iter().enumerate() {
+                    if let Some(&mid) = mcp_ids.get(mi) {
+                        self.bind(mid, sid, i == 0)?;
+                    }
+                }
+            }
+        }
+        self.audit("wudi-catalog", "seeded", &format!("{} manuals ({} new safe, {} new isolated)", manuals.len(), new_safe, new_iso));
+        Ok((new_safe, new_iso))
     }
 }
