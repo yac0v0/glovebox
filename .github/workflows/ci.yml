@@ -1,0 +1,57 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  core:
+    name: core + cli (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+      - run: cargo build --release -p glovebox
+
+  desktop:
+    name: tauri shell (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux webview deps
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Generate placeholder icon
+        shell: bash
+        run: |
+          mkdir -p src-tauri/icons
+          python3 - <<'PYEOF'
+          import struct, zlib
+          w=h=64; rows=[]
+          for y in range(h):
+              row=bytearray([0])
+              for x in range(w):
+                  edge = x<4 or y<4 or x>=w-4 or y>=h-4
+                  r,g,b = (88,166,255) if not edge else (22,27,34)
+                  row += bytes([r,g,b,255])
+              rows.append(bytes(row))
+          def chunk(t,d):
+              return struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)&0xffffffff)
+          png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",w,h,8,6,0,0,0))+chunk(b"IDAT",zlib.compress(b"".join(rows)))+chunk(b"IEND",b"")
+          open("src-tauri/icons/icon.png","wb").write(png)
+          PYEOF
+      - name: Build desktop shell
+        working-directory: src-tauri
+        run: cargo build --release
