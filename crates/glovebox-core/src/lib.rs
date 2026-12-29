@@ -157,6 +157,12 @@ pub struct Skill {
     pub body: String,
     pub content_hash: String,
     pub source: String, // manual | ai_draft | import | builtin
+    /// Provenance hard gate (borrowed: Claude-BugHunter discipline):
+    /// where this manual came from, citable reference + version.
+    /// Empty provenance cannot be approved into routing (builtin
+    /// sample manuals carry explicit builtin provenance).
+    #[serde(default)]
+    pub provenance: String,
     #[serde(default)]
     pub updated_at: i64,
 }
@@ -200,6 +206,9 @@ pub struct Evidence {
     pub success: bool,
     pub detail: String,
     pub created_at: i64,
+    /// Proof-of-evidence level 0..3 (see EvidenceEnvelope).
+    #[serde(default)]
+    pub proof_level: i64,
 }
 
 /// Standard evidence envelope (borrowed: frida-mobile-mcp evidence
@@ -212,11 +221,36 @@ pub struct EvidenceEnvelope {
     pub coverage: String,
     pub limitations: Vec<String>,
     pub created_at: i64,
+    /// Proof level (borrowed: RedClaw PoE 0-3): 0 assertion/ranking,
+    /// 1 checked (probe list, scan, counts), 2 executed (real run /
+    /// fault / deep call), 3 proven (repeated real-task success or
+    /// canary reaching the sink). Severity/confidence claims are
+    /// capped by this level; a route ranking is never proof.
+    #[serde(default)]
+    pub proof_level: i64,
+    #[serde(default)]
+    pub proof_label: String,
+}
+pub fn proof_label(level: i64) -> &'static str {
+    match level { 0 => "assertion", 1 => "checked", 2 => "executed", _ => "proven" }
 }
 pub fn evidence_envelope(kind: &str, seed: &str, coverage: String, limitations: Vec<String>) -> EvidenceEnvelope {
+    // Default proof by kind: rankings assert, checks verify shape,
+    // trajectories/faults record real execution.
+    let level = match kind {
+        "route" => 0,
+        "trajectory" | "fault_injection" => 2,
+        _ => 1,
+    };
+    evidence_envelope_proof(kind, seed, coverage, limitations, level)
+}
+pub fn evidence_envelope_proof(kind: &str, seed: &str, coverage: String,
+                               limitations: Vec<String>, proof_level: i64) -> EvidenceEnvelope {
+    let proof_level = proof_level.clamp(0, 3);
     EvidenceEnvelope {
         evidence_id: format!("ev-{}", &content_hash(&format!("{kind}:{seed}"))[..12]),
         kind: kind.to_string(), coverage, limitations, created_at: now(),
+        proof_level, proof_label: proof_label(proof_level).to_string(),
     }
 }
 
@@ -366,6 +400,13 @@ pub struct Candidate {
     /// fresh | stale (>60d since update/probe) | not_checked (never probed)
     #[serde(default)]
     pub freshness: String,
+    /// Combination proof level 0..3 from real runs (see envelope).
+    #[serde(default)]
+    pub proof_level: i64,
+    /// Manual provenance status: cited | missing (missing is penalised
+    /// and doctor-listed; new approvals are hard-gated on it).
+    #[serde(default)]
+    pub provenance_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,8 +449,127 @@ pub struct RouteResult {
     pub match_status: String, // matched | no_match
     #[serde(default)]
     pub guardrail: Option<GuardrailReport>,
+    /// Intent schema classification (category + typed args) that ran
+    /// before tag routing; unknown intent never invents a match.
+    #[serde(default)]
+    pub intent: Intent,
+    /// What-loads-when account for the top manual (borrowed:
+    /// diagram-design progressive disclosure): sections, decisions,
+    /// tokens used vs saved against loading the whole manual.
+    #[serde(default)]
+    pub top_load_account: Option<LoadAccount>,
     #[serde(default)]
     pub envelope: EvidenceEnvelope,
+}
+
+/// Typed intent (borrowed: XingChen Intent category+args schema).
+/// Deterministic, no LLM: fixed category enum, allow-listed arg keys,
+/// validation rejects anything outside the schema. The classifier
+/// proposes; deterministic validation decides what routing may use.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Intent {
+    pub schema_version: i64,
+    pub category: String,
+    pub args: BTreeMap<String, String>,
+    pub confidence: f64,
+    pub matched_terms: Vec<String>,
+    pub tags: Vec<String>,
+}
+pub const INTENT_CATEGORIES: &[&str] = &[
+    "reverse_apk", "reverse_binary", "protocol_analysis", "firmware_audit",
+    "dynamic_hook", "data_layer_audit", "pentest_recon", "generic_audit", "unknown",
+];
+pub const INTENT_ARG_KEYS: &[&str] = &["target_type", "tool_named", "artifact_ext", "focus"];
+pub fn validate_intent(intent: &Intent) -> Vec<String> {
+    let mut errs = Vec::new();
+    if !INTENT_CATEGORIES.contains(&intent.category.as_str()) {
+        errs.push(format!("category '{}' outside schema enum", intent.category));
+    }
+    for (k, v) in &intent.args {
+        if !INTENT_ARG_KEYS.contains(&k.as_str()) {
+            errs.push(format!("arg key '{k}' outside schema allow-list"));
+        }
+        if v.trim().is_empty() { errs.push(format!("arg '{k}' empty")); }
+    }
+    if !(0.0..=1.0).contains(&intent.confidence) {
+        errs.push("confidence outside 0..1".into());
+    }
+    errs
+}
+/// Deterministic intent classification over task text.
+pub fn classify_intent(task: &str) -> Intent {
+    let t = task.to_lowercase();
+    // (category, terms, tags, focus)
+    let rules: &[(&str, &[&str], &[&str], &str)] = &[
+        ("reverse_apk", &["apk", "安卓", "android", "jadx", "smali", "apktool"], &["安卓", "逆向"], "apk"),
+        ("data_layer_audit", &["sqlite", "wal", "本地数据库", "本地数据", "数据层", "明文存储"], &["安卓", "逆向"], "local-data"),
+        ("protocol_analysis", &["协议", "抓包", "帧格式", "protocol", "tcp", "udp", "私有协议"], &["协议", "逆向"], "protocol"),
+        ("firmware_audit", &["固件", "firmware", "binwalk", "iot"], &["固件", "逆向"], "firmware"),
+        ("dynamic_hook", &["frida", "hook", "动态调试", "attach"], &["安卓", "逆向"], "runtime"),
+        ("pentest_recon", &["渗透", "src", "众测", "bug bounty", "漏洞挖掘", "recon"], &["渗透"], "recon"),
+        ("reverse_binary", &["逆向", "反编译", "反汇编", "elf", "exe", "pe文件", "wasm", "webassembly", "vmprotect", "upx", "脱壳", "加壳", "授权校验", "license", "radare2", "ghidra", "ida", ".net", "dnspy", "字节码", "混淆"], &["逆向"], "binary"),
+        ("generic_audit", &["审计", "audit", "检查", "分析"], &["通用"], "audit"),
+    ];
+    let mut best: Option<(&str, Vec<String>, &[&str], &str)> = None;
+    for (cat, terms, tags, focus) in rules {
+        let hits: Vec<String> = terms.iter()
+            .filter(|term| t.contains(**term)).map(|x| x.to_string()).collect();
+        if hits.is_empty() { continue; }
+        // Most specific (most hits) wins; rule order breaks ties so
+        // apk/data/protocol beat the generic reverse bucket.
+        if best.as_ref().map(|b| hits.len() > b.1.len()).unwrap_or(true) {
+            best = Some((cat, hits, tags, focus));
+        }
+    }
+    let mut args: BTreeMap<String, String> = BTreeMap::new();
+    for ext in ["apk", "elf", "exe", "wasm", "so", "dll", "bin", "db", "sqlite"] {
+        if t.contains(&format!(".{ext}")) || t.split_whitespace().any(|w| w == ext) {
+            args.insert("artifact_ext".into(), ext.into());
+            args.insert("target_type".into(), ext.into());
+            break;
+        }
+    }
+    for tool in ["jadx", "ghidra", "frida", "radare2", "r2mcp", "ida", "apktool", "rea", "reva", "dnspy", "binwalk"] {
+        if t.contains(tool) { args.insert("tool_named".into(), tool.into()); break; }
+    }
+    match best {
+        Some((cat, hits, tags, focus)) => {
+            args.entry("focus".into()).or_insert_with(|| focus.to_string());
+            if !args.contains_key("target_type") {
+                args.insert("target_type".into(), focus.to_string());
+            }
+            Intent {
+                schema_version: 1, category: cat.to_string(), args,
+                confidence: (0.45 + 0.15 * hits.len() as f64).min(0.95),
+                matched_terms: hits,
+                tags: tags.iter().map(|x| x.to_string()).collect(),
+            }
+        }
+        None => Intent {
+            schema_version: 1, category: "unknown".into(), args,
+            confidence: 0.0, matched_terms: vec![], tags: vec![],
+        },
+    }
+}
+
+/// One row of the what-loads-when table for a manual.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoadTableRow {
+    pub heading: String,
+    pub est_tokens: usize,
+    pub decision: String, // loaded | omitted | truncated
+    pub reason: String,   // intro-always | query-hit | budget-fill | over-budget
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LoadAccount {
+    pub skill_id: i64,
+    pub skill_name: String,
+    pub budget_tokens: usize,
+    pub used_tokens: usize,
+    pub total_tokens: usize,
+    pub saved_tokens: usize,
+    pub saved_pct: f64,
+    pub load_table: Vec<LoadTableRow>,
 }
 
 /// Synonyms for capability names used in skill.requires, matched
@@ -467,6 +627,13 @@ pub struct SkillLoad {
     pub truncated: bool,
     pub sections: Vec<SkillSection>,
     pub omitted_headings: Vec<String>,
+    /// Token account: what progressive disclosure saved vs whole manual.
+    #[serde(default)]
+    pub saved_tokens: usize,
+    #[serde(default)]
+    pub saved_pct: f64,
+    #[serde(default)]
+    pub load_table: Vec<LoadTableRow>,
     #[serde(default)]
     pub envelope: EvidenceEnvelope,
 }
@@ -536,8 +703,38 @@ pub struct DoctorReport {
     pub counts_verified: bool,
     pub problems: Vec<String>,
     pub warnings: Vec<String>,
+    /// Routable manuals with no citable provenance (legacy entries;
+    /// new approvals are hard-gated). Named, with remediation.
+    #[serde(default)]
+    pub provenance_missing: Vec<String>,
     #[serde(default)]
     pub envelope: EvidenceEnvelope,
+}
+
+/// Baseline snapshot for doctor diff (borrowed: RedClaw report
+/// --baseline): fingerprints of problems/warnings + counts, so a
+/// later run reports fixed / new / still-present instead of a
+/// fresh wall of text. Fingerprints exclude volatile numbers.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BaselineSnapshot {
+    pub generated_at: i64,
+    pub check_status: String,
+    pub mcps_total: usize,
+    pub skills_total: usize,
+    pub bindings: usize,
+    pub fingerprints: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BaselineDiff {
+    pub fixed: Vec<String>,
+    pub new_findings: Vec<String>,
+    pub still_present: Vec<String>,
+    pub envelope: EvidenceEnvelope,
+}
+pub fn finding_fingerprint(text: &str) -> String {
+    // Strip digits so "61 days" vs "62 days" is the same finding.
+    let norm: String = text.chars().filter(|c| !c.is_ascii_digit()).collect();
+    format!("{}:{}", &content_hash(&norm)[..12], text)
 }
 
 // ---------------------------------------------------------------- store
@@ -567,7 +764,7 @@ CREATE TABLE IF NOT EXISTS skills(
   requires TEXT NOT NULL DEFAULT '', acceptance TEXT NOT NULL DEFAULT '',
   fallback TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
   content_hash TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'manual',
-  updated_at INTEGER NOT NULL DEFAULT 0);
+  provenance TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS bindings(
   mcp_id INTEGER NOT NULL, skill_id INTEGER NOT NULL,
   priority INTEGER NOT NULL DEFAULT 0, runs INTEGER NOT NULL DEFAULT 0,
@@ -582,7 +779,8 @@ CREATE TABLE IF NOT EXISTS audit_records(
 CREATE TABLE IF NOT EXISTS evidence(
   id INTEGER PRIMARY KEY, task TEXT NOT NULL, mcp_id INTEGER NOT NULL,
   skill_id INTEGER NOT NULL, tier INTEGER NOT NULL DEFAULT 1,
-  success INTEGER NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+  success INTEGER NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+  proof_level INTEGER NOT NULL DEFAULT 2);
 CREATE TABLE IF NOT EXISTS runs(
   id INTEGER PRIMARY KEY, task TEXT NOT NULL, mcp_id INTEGER NOT NULL,
   skill_id INTEGER NOT NULL, tier INTEGER NOT NULL DEFAULT 1,
@@ -621,6 +819,8 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("runs", "scope_json", "TEXT NOT NULL DEFAULT ''"),
         ("runs", "scope_hash", "TEXT NOT NULL DEFAULT ''"),
         ("runs", "scope_version", "INTEGER NOT NULL DEFAULT 1"),
+        ("skills", "provenance", "TEXT NOT NULL DEFAULT ''"),
+        ("evidence", "proof_level", "INTEGER NOT NULL DEFAULT 2"),
     ] {
         let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?
@@ -771,8 +971,8 @@ impl Store {
 
     pub fn add_skill(&self, s: &Skill) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO skills(name,version,status,triggers,anti_triggers,tags,priority_tag,requires,acceptance,fallback,body,content_hash,source,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            "INSERT INTO skills(name,version,status,triggers,anti_triggers,tags,priority_tag,requires,acceptance,fallback,body,content_hash,source,provenance,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             params![
                 s.name,
                 s.version,
@@ -787,6 +987,7 @@ impl Store {
                 s.body,
                 content_hash(&s.body),
                 s.source,
+                s.provenance,
                 if s.updated_at > 0 { s.updated_at } else { now() }
             ],
         )?;
@@ -814,7 +1015,7 @@ impl Store {
 
     pub fn list_skills(&self) -> Result<Vec<Skill>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,name,version,status,triggers,anti_triggers,tags,priority_tag,requires,acceptance,fallback,body,content_hash,source,updated_at FROM skills ORDER BY id",
+            "SELECT id,name,version,status,triggers,anti_triggers,tags,priority_tag,requires,acceptance,fallback,body,content_hash,source,provenance,updated_at FROM skills ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Skill {
@@ -832,7 +1033,8 @@ impl Store {
                 body: r.get(11)?,
                 content_hash: r.get(12)?,
                 source: r.get(13)?,
-                updated_at: r.get(14)?,
+                provenance: r.get(14)?,
+                updated_at: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -893,15 +1095,37 @@ impl Store {
         success: bool,
         detail: &str,
     ) -> Result<i64> {
+        // Default: an executed run report (proof 2).
+        self.record_outcome_proof(task, mcp_id, skill_id, tier, success, detail, 2)
+    }
+    /// Proof-capped outcome recording: only executed/proven evidence
+    /// (level >= 2) moves combination success stats. Assertion or
+    /// checked-only reports are stored but never inflate ranking.
+    pub fn record_outcome_proof(
+        &self,
+        task: &str,
+        mcp_id: i64,
+        skill_id: i64,
+        tier: i64,
+        success: bool,
+        detail: &str,
+        proof_level: i64,
+    ) -> Result<i64> {
+        let proof_level = proof_level.clamp(0, 3);
         let g = guardrail_check(detail, "evidence");
         if !g.allowed {
             self.audit(task, "guardrail_blocked", &g.violations.join("; "));
             return msg(format!("guardrail blocked evidence detail: {}", g.violations.join("; ")));
         }
         self.conn.execute(
-            "INSERT INTO evidence(task,mcp_id,skill_id,tier,success,detail,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![task, mcp_id, skill_id, tier, success as i64, detail, now()],
+            "INSERT INTO evidence(task,mcp_id,skill_id,tier,success,detail,created_at,proof_level) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![task, mcp_id, skill_id, tier, success as i64, detail, now(), proof_level],
         )?;
+        if proof_level < 2 {
+            self.audit(task, "evidence_below_proof",
+                &format!("proof_level {proof_level} stored, combo stats untouched"));
+            return Ok(self.conn.last_insert_rowid());
+        }
         // Ensure a binding row exists so combo stats accumulate even for
         // tag-matched (previously unbound) combinations that just ran.
         self.conn.execute(
@@ -917,7 +1141,7 @@ impl Store {
 
     pub fn list_evidence(&self, limit: i64) -> Result<Vec<Evidence>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,task,mcp_id,skill_id,tier,success,detail,created_at FROM evidence ORDER BY id DESC LIMIT ?1",
+            "SELECT id,task,mcp_id,skill_id,tier,success,detail,created_at,proof_level FROM evidence ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], |r| {
             Ok(Evidence {
@@ -929,6 +1153,7 @@ impl Store {
                 success: r.get::<_, i64>(5)? != 0,
                 detail: r.get(6)?,
                 created_at: r.get(7)?,
+                proof_level: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -1143,6 +1368,10 @@ pub fn parse_skill_md(text: &str, source: &str) -> Result<Skill> {
         body,
         content_hash: String::new(),
         source: source.to_string(),
+        provenance: fields.get("provenance")
+            .or_else(|| fields.get("source_url"))
+            .or_else(|| fields.get("reference"))
+            .cloned().unwrap_or_default(),
         updated_at: 0,
     })
 }
@@ -1202,6 +1431,15 @@ impl Store {
         if s.body.trim().len() < 40 {
             problems.push("body too short to be a usable manual".into());
         }
+        // Provenance hard gate: no citable source, no routing.
+        // (7-question gate: source? reference? version? triggers?
+        // tags? acceptance? scan pass? -- any no kills approval.)
+        if s.provenance.trim().is_empty() {
+            problems.push("missing provenance (citable source/reference required; frontmatter provenance:)".into());
+        }
+        if s.version.trim().is_empty() {
+            problems.push("missing version".into());
+        }
         let scan = scan_skill_text(&s.name, &s.body);
         for f in &scan.findings {
             // Keep the historical "suspicious pattern" wording visible.
@@ -1255,6 +1493,11 @@ impl Store {
                 "skill {id} is {}, only checked/pending_review can be approved",
                 s.status.as_str()
             ));
+        }
+        if s.provenance.trim().is_empty() {
+            return msg(format!(
+                "provenance hard gate: skill {id} '{}' has no citable provenance; approval refused until provenance is recorded",
+                s.name));
         }
         self.set_skill_status(id, Status::Trial)
     }
@@ -1947,6 +2190,11 @@ impl Store {
         };
 
         let task_lower = task.to_lowercase();
+        // Intent schema layer first: typed category+args, validated.
+        // Only a validated non-unknown intent may awaken tags; an
+        // unknown intent invents nothing (no_match stays honest).
+        let intent = classify_intent(task);
+        let intent_errors = validate_intent(&intent);
         // Tags awakened by the task text (keyword triggers + tag names).
         let mut matched_tags: Vec<String> = Vec::new();
         for s in &skills {
@@ -1963,6 +2211,11 @@ impl Store {
                         matched_tags.push(t.clone());
                     }
                 }
+            }
+        }
+        if intent_errors.is_empty() && intent.category != "unknown" {
+            for t in &intent.tags {
+                if !matched_tags.contains(t) { matched_tags.push(t.clone()); }
             }
         }
         let adjacent: Vec<String> = matched_tags
@@ -2119,6 +2372,19 @@ impl Store {
                 } else if freshness == "not_checked" {
                     reasons.push("NOT CHECKED：MCP 未探针，工具表未核实".into());
                 }
+                // Proof level from real combination runs; provenance
+                // missing is penalised (legacy routable manuals) and
+                // named, never silently trusted.
+                let proof_level = if combo_runs >= 8 && combo_rate >= 0.8 { 3 }
+                    else if combo_runs >= 3 { 2 }
+                    else if combo_runs >= 1 || mcp.status == Status::Active { 1 }
+                    else { 0 };
+                reasons.push(format!("proof_level {proof_level}（{}）", proof_label(proof_level)));
+                let provenance_status = if skill.provenance.trim().is_empty() {
+                    score -= 8.0;
+                    reasons.push("provenance 缺失 -8（无出处手册降级，doctor 列明）".into());
+                    "missing".to_string()
+                } else { "cited".to_string() };
                 candidates.push(Candidate {
                     mcp_id: mcp.id,
                     mcp_name: mcp.name.clone(),
@@ -2132,6 +2398,8 @@ impl Store {
                     requires_missing,
                     reasons,
                     freshness,
+                    proof_level,
+                    provenance_status,
                 });
             }
         }
@@ -2205,8 +2473,21 @@ impl Store {
             }
         }
         if no_match { limitations.push("no tier 1-3 match; generic fallback is not a match".into()); }
+        limitations.push("proof_level 0 (assertion): ranking only, not execution proof".into());
+        if !intent_errors.is_empty() {
+            limitations.push(format!("intent schema errors: {}", intent_errors.join("; ")));
+        }
+        let top_load_account = candidates.first()
+            .and_then(|c| self.load_skill_sections(c.skill_id, DEFAULT_SKILL_BUDGET, task).ok())
+            .map(|l| LoadAccount {
+                skill_id: l.skill_id, skill_name: l.skill_name,
+                budget_tokens: l.budget_tokens, used_tokens: l.used_tokens,
+                total_tokens: l.total_tokens, saved_tokens: l.saved_tokens,
+                saved_pct: l.saved_pct, load_table: l.load_table,
+            });
         let envelope = evidence_envelope("route", task,
-            format!("{} candidates, matched_tags={:?}, match_status={}", candidates.len(), matched_tags, match_status),
+            format!("{} candidates, matched_tags={:?}, match_status={}, intent={}({:.2})",
+                candidates.len(), matched_tags, match_status, intent.category, intent.confidence),
             limitations);
         Ok(RouteResult {
             task: task.to_string(),
@@ -2220,6 +2501,8 @@ impl Store {
             no_match,
             match_status,
             guardrail: Some(guardrail),
+            intent,
+            top_load_account,
             envelope,
         })
     }
@@ -2243,14 +2526,21 @@ impl Store {
         });
         let mut used = 0usize; let mut picked: Vec<SkillSection> = Vec::new();
         let mut omitted: Vec<String> = Vec::new();
+        let mut load_table: Vec<LoadTableRow> = Vec::new();
         for i in order {
             let sec = &sections[i];
+            let hit = !q.is_empty() && (sec.heading.to_lowercase().contains(&q)
+                || sec.body.to_lowercase().contains(&q));
+            let reason = if i == 0 { "intro-always" } else if hit { "query-hit" } else { "budget-fill" };
             if used + sec.est_tokens <= budget_tokens {
                 used += sec.est_tokens; picked.push(sec.clone());
-            } else if picked.is_empty() && budget_tokens > 20 {
-                // Single oversized section: truncate body to fit
-                // rather than returning nothing.
-                let room = budget_tokens - estimate_tokens(&sec.heading) - 4;
+                load_table.push(LoadTableRow { heading: sec.heading.clone(),
+                    est_tokens: sec.est_tokens, decision: "loaded".into(), reason: reason.into() });
+            } else if (picked.is_empty() || hit) && budget_tokens > used + 8 {
+                // Oversized (query-hit) section: truncate body to the
+                // remaining budget rather than dropping the very
+                // section the query asked for.
+                let room = budget_tokens - used - estimate_tokens(&sec.heading) - 4;
                 let mut body = String::new();
                 for c in sec.body.chars() {
                     if estimate_tokens(&body) >= room { break; }
@@ -2261,14 +2551,27 @@ impl Store {
                 used += est;
                 picked.push(SkillSection { heading: sec.heading.clone(), body, est_tokens: est });
                 omitted.push(format!("{}（余部）", sec.heading));
-            } else { omitted.push(sec.heading.clone()); }
+                load_table.push(LoadTableRow { heading: sec.heading.clone(),
+                    est_tokens: sec.est_tokens, decision: "truncated".into(),
+                    reason: "oversized section truncated to remaining budget".into() });
+            } else {
+                omitted.push(sec.heading.clone());
+                load_table.push(LoadTableRow { heading: sec.heading.clone(),
+                    est_tokens: sec.est_tokens, decision: "omitted".into(),
+                    reason: "over-budget".into() });
+            }
         }
+        // Present the table in document order, not pick order.
+        load_table.sort_by_key(|r| sections.iter().position(|x| x.heading == r.heading).unwrap_or(usize::MAX));
+        let saved_tokens = total.saturating_sub(used);
+        let saved_pct = if total > 0 { saved_tokens as f64 * 100.0 / total as f64 } else { 0.0 };
         let envelope = evidence_envelope("skill_load", &format!("{skill_id}:{query}"),
             format!("{}/{} sections within {} token budget", picked.len(), sections.len(), budget_tokens),
             if omitted.is_empty() { vec![] } else { vec![format!("omitted sections: {}", omitted.join(", "))] });
         Ok(SkillLoad { skill_id, skill_name: skill.name, budget_tokens,
             used_tokens: used, total_tokens: total,
-            truncated: !omitted.is_empty(), sections: picked, omitted_headings: omitted, envelope })
+            truncated: !omitted.is_empty(), sections: picked, omitted_headings: omitted,
+            saved_tokens, saved_pct, load_table, envelope })
     }
 
     /// One-command self check: registry health, orphan bindings,
@@ -2320,6 +2623,15 @@ impl Store {
         for s in skills.iter().filter(|s| s.status == Status::Quarantined) {
             warnings.push(format!("手册「{}」隔离中（安全扫描命中），待人工复核 review-skill {} approve|reject", s.name, s.id));
         }
+        let mut provenance_missing: Vec<String> = Vec::new();
+        for s in skills.iter().filter(|s| s.status.routable()) {
+            if s.provenance.trim().is_empty() {
+                provenance_missing.push(format!(
+                    "手册「{}」provenance 缺失；Remediation: 记录可引用出处后重新审核，或 rollback-skill {}",
+                    s.name, s.id));
+            }
+        }
+        for x in &provenance_missing { warnings.push(x.clone()); }
         for s in skills.iter().filter(|s| s.status.routable()) {
             let scan = scan_skill_text(&s.name, &s.body);
             if scan.verdict == "quarantine" {
@@ -2388,7 +2700,7 @@ impl Store {
             skills_isolated: skills.iter().filter(|s| !s.status.routable()).count(),
             bindings: bindings.len(),
             skills_quarantined: skills.iter().filter(|s| s.status == Status::Quarantined).count(),
-            stale, not_checked, check_status, counts_verified,
+            stale, not_checked, check_status, counts_verified, provenance_missing,
             envelope: evidence_envelope("doctor", &format!("{}:{}:{}", mcps.len(), skills.len(), bindings.len()),
                 format!("registry check: {} MCP, {} manuals, {} bindings", mcps.len(), skills.len(), bindings.len()),
                 vec!["doctor checks registry shape, not live MCP health; probe for that".into()]),
@@ -2509,6 +2821,7 @@ impl Store {
                 body: format!("# {name}\n\n## 思路\n先确认目标与边界，再按检查点推进，每一步记录证据。\n\n## 检查点\n1. 入口定位\n2. 关键判断分支\n3. 结论复现\n\n## 失败预案\n同标签换手册，相邻标签探路，全部失败汇总上报。\n"),
                 content_hash: String::new(),
                 source: "builtin".into(),
+                provenance: "builtin sample set (glovebox seed_sample)".into(),
                 updated_at: 0,
             };
             ids.push(self.add_skill(&skill)?);
@@ -3147,6 +3460,8 @@ pub struct RegistryEntry {
     pub tags: Vec<String>,
     #[serde(default)]
     pub source: String,
+    #[serde(default)]
+    pub provenance: String,
     /// Content pin: hash of canonical entry content. Verified on
     /// install when present; mismatch rejects the entry fail-closed.
     /// FNV-1a change detection, not a signature (stated, not hidden).
@@ -3237,7 +3552,7 @@ impl Store {
                 triggers: sk.triggers.clone(), anti_triggers: sk.anti_triggers.clone(),
                 requires: sk.requires.clone(), acceptance: sk.acceptance.clone(),
                 fallback: sk.fallback.clone(), body: sk.body.clone(),
-                tags: sk.tags.clone(), source: "registry".into(),
+                tags: sk.tags.clone(), source: "registry".into(), provenance: sk.provenance.clone(),
                 ..Default::default()
             };
             e.content_hash = e.pin();
@@ -3361,7 +3676,7 @@ impl Store {
                     tags: e.tags.clone(), priority_tag: false, requires: e.requires.clone(),
                     acceptance: e.acceptance.clone(), fallback: e.fallback.clone(),
                     body: e.body.clone(), content_hash: String::new(),
-                    source: "registry".into(), updated_at: 0,
+                    source: "registry".into(), provenance: e.provenance.clone(), updated_at: 0,
                 })?;
                 self.audit(&e.name, "registry_installed",
                     &format!("v{} {} (human approval required)", e.version, status.as_str()));
@@ -3384,11 +3699,11 @@ impl Store {
                         Status::PendingReview // changed body: human re-review
                     };
                     self.conn.execute(
-                        "UPDATE skills SET version=?1, triggers=?2, anti_triggers=?3, tags=?4, requires=?5, acceptance=?6, fallback=?7, body=?8, content_hash=?9, status=?10, updated_at=?11 WHERE id=?12",
+                        "UPDATE skills SET version=?1, triggers=?2, anti_triggers=?3, tags=?4, requires=?5, acceptance=?6, fallback=?7, body=?8, content_hash=?9, status=?10, provenance=?11, updated_at=?12 WHERE id=?13",
                         params![e.version, join_csv(&e.triggers), join_csv(&e.anti_triggers),
                                 join_csv(&e.tags), join_csv(&e.requires), e.acceptance,
                                 e.fallback, e.body, content_hash(&e.body), status.as_str(),
-                                now(), old.id])?;
+                                e.provenance, now(), old.id])?;
                     self.audit(&e.name, "registry_updated",
                         &format!("v{} -> v{} status {}", old.version, e.version, status.as_str()));
                     rep.updated.push(format!("skill:{} v{} -> v{} ({})",
@@ -3448,6 +3763,237 @@ impl Store {
     }
 }
 
+
+
+// ------------------------------------------- run checkpoint resume
+//
+// Borrowed: Ghost-Downloader serializable task state. A run's full
+// state (combo, tried list, stage gate, frozen scope, events, chain
+// hops) exports to one checksummed JSON document and resumes in
+// another process/DB without losing the trail. Resume lands paused:
+// a human glove continues it, agents never self-resume.
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunCheckpoint {
+    pub checkpoint_version: i64,
+    pub exported_at: i64,
+    pub run: Run,
+    pub events: Vec<serde_json::Value>,
+    pub chain: Vec<ChainHop>,
+    pub checksum: String,
+}
+impl RunCheckpoint {
+    fn compute_checksum(&self) -> String {
+        let mut bare = self.clone();
+        bare.checksum = String::new();
+        content_hash(&serde_json::to_string(&bare).unwrap_or_default())
+    }
+}
+
+impl Store {
+    pub fn export_run_checkpoint(&self, run_id: i64) -> Result<RunCheckpoint> {
+        let run = self.get_run(run_id)?;
+        self.verify_scope(&run)?;
+        let events = self.list_run_events(run_id)?.into_iter()
+            .map(|(k, d)| serde_json::json!({"kind": k, "detail": d})).collect();
+        let mut cp = RunCheckpoint {
+            checkpoint_version: 1, exported_at: now(), run,
+            events, chain: self.list_chain(run_id)?, checksum: String::new(),
+        };
+        cp.checksum = cp.compute_checksum();
+        Ok(cp)
+    }
+
+    /// Resume a checkpointed run into this store. Combo must exist in
+    /// this registry (ids are registry-local; a missing combo is an
+    /// explicit error, never a silent remap). Lands paused for the
+    /// human glove; tried/stage/scope/events/chain are preserved.
+    pub fn resume_run_checkpoint(&self, cp: &RunCheckpoint) -> Result<Run> {
+        if cp.checkpoint_version != 1 {
+            return msg(format!("unsupported checkpoint_version {}", cp.checkpoint_version));
+        }
+        if cp.compute_checksum() != cp.checksum {
+            return msg("checkpoint checksum mismatch: file altered, resume refused fail-closed");
+        }
+        let g = guardrail_check(&cp.run.task, "task");
+        if !g.allowed {
+            return msg(format!("guardrail blocked checkpoint task: {}", g.violations.join("; ")));
+        }
+        if let Some(scope) = &cp.run.scope {
+            if scope.hash() != cp.run.scope_hash {
+                return msg("checkpoint scope hash mismatch: frozen scope altered, resume refused");
+            }
+        }
+        let mcps = self.list_mcps()?; let skills = self.list_skills()?;
+        if !mcps.iter().any(|m| m.id == cp.run.mcp_id)
+            || !skills.iter().any(|x| x.id == cp.run.skill_id) {
+            return msg(format!(
+                "checkpoint combo mcp={} skill={} not in this registry; install/seed the same library first (no silent remap)",
+                cp.run.mcp_id, cp.run.skill_id));
+        }
+        if matches!(cp.run.status.as_str(), "done" | "aborted" | "exhausted") {
+            return msg(format!("run already {}; nothing to resume", cp.run.status));
+        }
+        self.conn.execute(
+            "INSERT INTO runs(task,mcp_id,skill_id,tier,status,tried,created_at,stage,scope_json,scope_hash,scope_version) VALUES(?1,?2,?3,?4,'paused',?5,?6,?7,?8,?9,?10)",
+            params![cp.run.task, cp.run.mcp_id, cp.run.skill_id, cp.run.tier,
+                    cp.run.tried.join(","), now(), cp.run.stage,
+                    cp.run.scope.as_ref().map(|sc| serde_json::to_string(sc).unwrap_or_default()).unwrap_or_default(),
+                    cp.run.scope_hash, cp.run.scope_version])?;
+        let id = self.conn.last_insert_rowid();
+        for e in &cp.events {
+            self.run_event(id, e["kind"].as_str().unwrap_or("event"),
+                           e["detail"].as_str().unwrap_or(""));
+        }
+        for hop in &cp.chain {
+            self.conn.execute(
+                "INSERT INTO chain_hops(run_id,depth,from_mcp,to_mcp,permissions,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![id, hop.depth, hop.from_mcp, hop.to_mcp, hop.permissions.join(","), now()])?;
+        }
+        self.run_event(id, "resumed_from_checkpoint",
+            &format!("original run {} exported_at {}; landed paused, human continue required; tried={} stage={} scope_v{}",
+                cp.run.id, cp.exported_at, cp.run.tried.len(), cp.run.stage, cp.run.scope_version));
+        self.get_run(id)
+    }
+
+    // ------------------------------------------------ baseline diff
+    pub fn baseline_snapshot(&self) -> Result<BaselineSnapshot> {
+        let d = self.doctor()?;
+        let mut fingerprints: Vec<String> = d.problems.iter().chain(d.warnings.iter())
+            .map(|x| finding_fingerprint(x)).collect();
+        fingerprints.sort(); fingerprints.dedup();
+        Ok(BaselineSnapshot {
+            generated_at: now(), check_status: d.check_status,
+            mcps_total: d.mcps_total, skills_total: d.skills_total,
+            bindings: d.bindings, fingerprints,
+        })
+    }
+    pub fn baseline_diff(&self, baseline: &BaselineSnapshot) -> Result<BaselineDiff> {
+        let now_snap = self.baseline_snapshot()?;
+        let key = |f: &String| f.split(':').next().unwrap_or("").to_string();
+        let old: std::collections::HashMap<String, String> =
+            baseline.fingerprints.iter().map(|f| (key(f), f.clone())).collect();
+        let cur: std::collections::HashMap<String, String> =
+            now_snap.fingerprints.iter().map(|f| (key(f), f.clone())).collect();
+        let fixed: Vec<String> = old.iter().filter(|(k, _)| !cur.contains_key(*k))
+            .map(|(_, v)| v.clone()).collect();
+        let new_findings: Vec<String> = cur.iter().filter(|(k, _)| !old.contains_key(*k))
+            .map(|(_, v)| v.clone()).collect();
+        let still_present: Vec<String> = cur.iter().filter(|(k, _)| old.contains_key(*k))
+            .map(|(_, v)| v.clone()).collect();
+        Ok(BaselineDiff {
+            envelope: evidence_envelope("baseline_diff", &format!("{}", baseline.generated_at),
+                format!("{} fixed, {} new, {} still present vs baseline {}",
+                    fixed.len(), new_findings.len(), still_present.len(), baseline.generated_at),
+                vec!["fingerprints strip digits; reworded findings read as fixed+new".into()]),
+            fixed, new_findings, still_present,
+        })
+    }
+}
+
+// ------------------------------------------- similar-project watch
+//
+// Borrowed: last30days multi-source research. The daily similar
+// check no longer trusts one search: observations arrive from many
+// sources (GitHub search/trending/releases/issues, awesome lists,
+// MCP registry), every claim needs a citation URL, ranking uses
+// real signals (stars, recency, release activity) not editorial
+// order, duplicates merge across sources, uncited rows drop loudly.
+// The kernel itself stays offline; the host/cron collects, this
+// ranks and reports deterministically.
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SimilarObservation {
+    pub repo: String,          // owner/name
+    pub url: String,           // citation, required
+    pub source: String,        // github-search | trending | releases | issues | awesome-list | mcp-registry | web
+    #[serde(default)] pub stars: i64,
+    #[serde(default)] pub pushed_days_ago: i64,
+    #[serde(default)] pub note: String,
+    #[serde(default)] pub borrow: String, // what Glovebox could learn
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimilarEntry {
+    pub repo: String,
+    pub url: String,
+    pub sources: Vec<String>,
+    pub stars: i64,
+    pub pushed_days_ago: i64,
+    pub signal_score: f64,
+    pub notes: Vec<String>,
+    pub borrow: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimilarReport {
+    pub entries: Vec<SimilarEntry>,
+    pub dropped_uncited: Vec<String>,
+    pub sources_seen: Vec<String>,
+    pub markdown: String,
+    pub envelope: EvidenceEnvelope,
+}
+/// Discovery sources for the daily check (host collects in parallel).
+pub const SIMILAR_SOURCES: &[(&str, &str)] = &[
+    ("github-search", "GitHub search: skill router / MCP registry / agent workbench / reverse MCP"),
+    ("trending", "GitHub Trending daily (real star velocity)"),
+    ("releases", "Known peers' releases (unreleased direction leaks here first)"),
+    ("issues", "Known peers' issues/PRs (pain points = our gaps)"),
+    ("awesome-list", "DiscoverBox/awesome-ai-reverse-engineering and peers"),
+    ("mcp-registry", "Official MCP Registry new entries"),
+    ("web", "Web search cross-check (never sole source for a claim)"),
+];
+pub fn similar_report(observations: &[SimilarObservation]) -> SimilarReport {
+    let mut by_repo: BTreeMap<String, SimilarEntry> = BTreeMap::new();
+    let mut dropped: Vec<String> = Vec::new();
+    let mut sources_seen: Vec<String> = Vec::new();
+    for o in observations {
+        if !sources_seen.contains(&o.source) { sources_seen.push(o.source.clone()); }
+        if o.url.trim().is_empty() || !o.url.starts_with("http") {
+            dropped.push(format!("{} via {} (no citation URL)", o.repo, o.source));
+            continue;
+        }
+        let e = by_repo.entry(o.repo.to_lowercase()).or_insert_with(|| SimilarEntry {
+            repo: o.repo.clone(), url: o.url.clone(), sources: vec![],
+            stars: 0, pushed_days_ago: i64::MAX, notes: vec![], borrow: vec![],
+            signal_score: 0.0,
+        });
+        if !e.sources.contains(&o.source) { e.sources.push(o.source.clone()); }
+        e.stars = e.stars.max(o.stars);
+        e.pushed_days_ago = e.pushed_days_ago.min(o.pushed_days_ago);
+        if !o.note.is_empty() && !e.notes.contains(&o.note) { e.notes.push(o.note.clone()); }
+        if !o.borrow.is_empty() && !e.borrow.contains(&o.borrow) { e.borrow.push(o.borrow.clone()); }
+    }
+    let mut entries: Vec<SimilarEntry> = by_repo.into_values().collect();
+    for e in &mut entries {
+        // Real-signal score: log stars + recency + multi-source
+        // corroboration. Editorial order never enters.
+        let recency = if e.pushed_days_ago <= 2 { 40.0 }
+            else if e.pushed_days_ago <= 7 { 20.0 }
+            else if e.pushed_days_ago <= 30 { 10.0 } else { 0.0 };
+        e.signal_score = ((e.stars.max(0) as f64 + 1.0).ln() * 10.0)
+            + recency + (e.sources.len() as f64 - 1.0) * 12.0;
+    }
+    entries.sort_by(|a, b| b.signal_score.partial_cmp(&a.signal_score)
+        .unwrap_or(std::cmp::Ordering::Equal));
+    let mut md = String::from("# Similar-project watch (multi-source, real-signal ranked)\n\n");
+    for (i, e) in entries.iter().enumerate() {
+        md.push_str(&format!("{}. **{}** ({}) score {:.1} | {}★ | pushed {}d ago | sources: {}\n",
+            i + 1, e.repo, e.url, e.signal_score, e.stars, e.pushed_days_ago, e.sources.join(", ")));
+        for n in &e.notes { md.push_str(&format!("   - {n}\n")); }
+        for b in &e.borrow { md.push_str(&format!("   - borrow: {b}\n")); }
+    }
+    if !dropped.is_empty() {
+        md.push_str(&format!("\nDropped uncited ({}): {}\n", dropped.len(), dropped.join("; ")));
+    }
+    SimilarReport {
+        envelope: evidence_envelope("similar_watch",
+            &format!("{}:{}", entries.len(), sources_seen.join(",")),
+            format!("{} repos from {} sources, {} uncited dropped",
+                entries.len(), sources_seen.len(), dropped.len()),
+            vec!["observations are host-collected public data; peers not installed or executed".into(),
+                 "signal score ranks attention, not quality".into()]),
+        entries, dropped_uncited: dropped, sources_seen, markdown: md,
+    }
+}
 
 // ------------------------------------------- fault injection regression
 //
@@ -3585,7 +4131,7 @@ pub fn run_fault_injection() -> Result<FaultReport> {
             triggers: vec!["逆向".into()], anti_triggers: vec![], tags: vec!["逆向".into()],
             priority_tag: false, requires: vec![], acceptance: "x".into(), fallback: "y".into(),
             body: "# 新范围手册\n\n足够长的正文用于路由与范围扩宽故障注入验证。".into(),
-            content_hash: String::new(), source: "manual".into(), updated_at: 0,
+            content_hash: String::new(), source: "manual".into(), provenance: "fault-injection fixture".into(), updated_at: 0,
         })?;
         store.bind(new_mcp, new_skill, true)?;
         // Chain to the out-of-scope MCP is blocked before expansion.
@@ -3620,6 +4166,104 @@ pub fn run_fault_injection() -> Result<FaultReport> {
             d.check_status == "not_checked" && !d.not_checked.is_empty() && d.counts_verified
                 && r.candidates.iter().any(|c| c.freshness == "not_checked"),
             format!("check_status={} not_checked={} counts_verified={}", d.check_status, d.not_checked.len(), d.counts_verified));
+    }
+    // 12. Intent schema + load account + provenance gate + proof cap.
+    {
+        let store = Store::open_memory()?; store.seed_sample()?;
+        let intent = classify_intent("安卓 apk 逆向 jadx 看授权逻辑");
+        let intent_ok = intent.category == "reverse_apk"
+            && validate_intent(&intent).is_empty()
+            && intent.args.get("tool_named").map(|x| x.as_str()) == Some("jadx");
+        let unknown = classify_intent("今晚做一碗牛肉面");
+        let r = store.route("逆向授权校验 license")?;
+        let load_ok = r.top_load_account.as_ref()
+            .map(|a| !a.load_table.is_empty() && a.used_tokens <= a.budget_tokens
+                && a.saved_tokens == a.total_tokens.saturating_sub(a.used_tokens))
+            .unwrap_or(false);
+        let proof_ok = r.envelope.proof_level == 0
+            && r.candidates.iter().all(|c| c.provenance_status == "cited");
+        // Provenance hard gate: no provenance -> draft, approve refused.
+        let no_prov = parse_skill_md(
+            "---\nname: 无出处手册\ntriggers: 固件\ntags: 固件\nacceptance: x\n---\n# 无出处\n足够长的正文用来通过长度检查，继续写内容凑够四十字以上继续。\n",
+            "manual")?;
+        let nid = store.ingest_skill(&no_prov)?;
+        let nst = store.list_skills()?.into_iter().find(|x| x.id == nid).unwrap().status;
+        let gate_ok = nst == Status::Draft && store.approve_skill(nid).is_err();
+        // Proof cap: assertion-level outcome must not move combo stats.
+        let top = r.candidates[0].clone();
+        let before = store.list_bindings()?.into_iter()
+            .find(|b| b.mcp_id == top.mcp_id && b.skill_id == top.skill_id)
+            .map(|b| b.runs).unwrap_or(0);
+        store.record_outcome_proof("逆向授权校验", top.mcp_id, top.skill_id, top.tier, true, "claimed", 0)?;
+        let after = store.list_bindings()?.into_iter()
+            .find(|b| b.mcp_id == top.mcp_id && b.skill_id == top.skill_id)
+            .map(|b| b.runs).unwrap_or(0);
+        case("intent_load_provenance_proof",
+            intent_ok && unknown.category == "unknown" && load_ok && proof_ok
+                && gate_ok && before == after,
+            format!("intent={} unknown={} load_ok={load_ok} gate_ok={gate_ok} combo_runs {before}->{after}",
+                intent.category, unknown.category));
+    }
+    // 13. Checkpoint export/resume across stores; tamper refused.
+    {
+        let a = Store::open_memory()?; a.seed_sample()?;
+        let run = a.start_run("逆向授权校验 license")?;
+        a.advance_stage(run.id, "plan", "spec ok")?;
+        a.report_checkpoint(run.id, "入口已定位", "low")?;
+        let cp = a.export_run_checkpoint(run.id)?;
+        let b = Store::open_memory()?; b.seed_sample()?;
+        let resumed = b.resume_run_checkpoint(&cp)?;
+        let mut tampered = cp.clone();
+        tampered.run.task = "改过的任务".into();
+        let tamper_refused = b.resume_run_checkpoint(&tampered).is_err();
+        case("checkpoint_resume_cross_store",
+            resumed.status == "paused" && resumed.stage == "plan"
+                && resumed.tried == run.tried && resumed.scope_hash == run.scope_hash
+                && tamper_refused,
+            format!("resumed status={} stage={} tried={} tamper_refused={tamper_refused}",
+                resumed.status, resumed.stage, resumed.tried.len()));
+    }
+    // 14. Baseline diff fixed/new/still.
+    {
+        let store = Store::open_memory()?; store.seed_reverse_catalog()?;
+        let base = store.baseline_snapshot()?;
+        let diff0 = store.baseline_diff(&base)?;
+        let jadx = store.list_mcps()?.into_iter().find(|m| m.name.contains("jadx")).unwrap();
+        store.set_mcp_status(jadx.id, Status::Active)?;
+        store.upsert_tool(jadx.id, "decompile_class", "decompile")?;
+        let diff1 = store.baseline_diff(&base)?;
+        case("baseline_diff",
+            diff0.new_findings.is_empty() && diff0.fixed.is_empty()
+                && !diff1.fixed.is_empty(),
+            format!("self-diff new={} fixed={}; after-probe fixed={} new={} still={}",
+                diff0.new_findings.len(), diff0.fixed.len(),
+                diff1.fixed.len(), diff1.new_findings.len(), diff1.still_present.len()));
+    }
+    // 15. Similar watch: multi-source merge, uncited dropped, ranked.
+    {
+        let obs = vec![
+            SimilarObservation { repo: "a/peer".into(), url: "https://github.com/a/peer".into(),
+                source: "github-search".into(), stars: 100, pushed_days_ago: 1,
+                note: "new release".into(), borrow: "registry".into() },
+            SimilarObservation { repo: "a/peer".into(), url: "https://github.com/a/peer/releases".into(),
+                source: "releases".into(), stars: 100, pushed_days_ago: 1,
+                note: "v2".into(), borrow: "".into() },
+            SimilarObservation { repo: "b/old".into(), url: "https://github.com/b/old".into(),
+                source: "web".into(), stars: 5000, pushed_days_ago: 90,
+                note: "".into(), borrow: "".into() },
+            SimilarObservation { repo: "c/nocite".into(), url: "".into(),
+                source: "web".into(), stars: 99999, pushed_days_ago: 0,
+                note: "".into(), borrow: "".into() },
+        ];
+        let rep = similar_report(&obs);
+        case("similar_multisource_ranked_cited",
+            rep.entries.len() == 2 && rep.dropped_uncited.len() == 1
+                && rep.entries[0].repo == "a/peer"
+                && rep.entries[0].sources.len() == 2
+                && rep.markdown.contains("https://github.com/a/peer"),
+            format!("entries={} dropped={} top={} sources={:?}",
+                rep.entries.len(), rep.dropped_uncited.len(),
+                rep.entries.first().map(|e| e.repo.as_str()).unwrap_or("-"), rep.sources_seen));
     }
     let passed = cases.iter().filter(|c| c.passed).count();
     Ok(FaultReport {
@@ -3718,7 +4362,7 @@ impl Store {
                 // must reach existing DBs); status/body/priority are the
                 // user's and stay untouched.
                 self.conn.execute(
-                    "UPDATE skills SET triggers=?1, tags=?2, requires=?3, acceptance=?4 WHERE id=?5",
+                    "UPDATE skills SET triggers=?1, tags=?2, requires=?3, acceptance=?4, provenance=CASE WHEN provenance='' THEN 'user skill packs distilled 2026-12-28; docs/reverse-vertical.md' ELSE provenance END WHERE id=?5",
                     params![triggers, tags, requires, acceptance, existing.id],
                 )?;
                 existing.id
@@ -3739,6 +4383,7 @@ impl Store {
                     body: format!("# {name}\n\n验收：{acceptance}\n\n全文见用户原始 Skill 包，本条为入库蒸馏版（触发/标签/绑定/验收）。\n"),
                     content_hash: String::new(),
                     source: "import".into(),
+                    provenance: "user skill packs distilled 2026-12-28; docs/reverse-vertical.md".into(),
                     updated_at: 0,
                 })?
             };
@@ -3856,12 +4501,12 @@ impl Store {
                 // make an unaudited script/cracking manual routable.
                 if *status == Status::Rejected {
                     self.conn.execute(
-                        "UPDATE skills SET triggers=?1, tags=?2, acceptance=?3, status='rejected' WHERE id=?4",
+                        "UPDATE skills SET triggers=?1, tags=?2, acceptance=?3, status='rejected', provenance=CASE WHEN provenance='' THEN 'wudi/rar pack per-book audit 2026-12-28; docs/wudi-pack-audit-2026-12-28.md' ELSE provenance END WHERE id=?4",
                         params![triggers, tags, acceptance, existing.id],
                     )?;
                 } else {
                     self.conn.execute(
-                        "UPDATE skills SET triggers=?1, tags=?2, acceptance=?3 WHERE id=?4",
+                        "UPDATE skills SET triggers=?1, tags=?2, acceptance=?3, provenance=CASE WHEN provenance='' THEN 'wudi/rar pack per-book audit 2026-12-28; docs/wudi-pack-audit-2026-12-28.md' ELSE provenance END WHERE id=?4",
                         params![triggers, tags, acceptance, existing.id],
                     )?;
                 }
@@ -3883,6 +4528,7 @@ impl Store {
                     body: format!("# {name}\n\n验收/隔离原因：{acceptance}\n\n全文见用户原始 Skill 包，本条为安全扫后蒸馏登记版；隔离本未执行其脚本、未入库原文。\n"),
                     content_hash: String::new(),
                     source: "import".into(),
+                    provenance: "wudi/rar pack per-book audit 2026-12-28; docs/wudi-pack-audit-2026-12-28.md".into(),
                     updated_at: 0,
                 })?
             };

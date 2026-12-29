@@ -98,7 +98,87 @@ fn main() {
             let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             store.run_trajectory(id)
         }
-        "doctor" => store.doctor().map(|r| serde_json::to_string_pretty(&r).unwrap()),
+        "doctor" => {
+            // doctor [--save-baseline <file>] [--baseline <file>]
+            let mut save: Option<String> = None; let mut base: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--save-baseline" if i + 1 < args.len() => { save = Some(args[i+1].clone()); i += 2; }
+                    "--baseline" if i + 1 < args.len() => { base = Some(args[i+1].clone()); i += 2; }
+                    _ => i += 1,
+                }
+            }
+            if let Some(path) = save {
+                store.baseline_snapshot().and_then(|snap| {
+                    std::fs::write(&path, serde_json::to_string_pretty(&snap).unwrap())
+                        .map(|_| format!("baseline saved -> {path} ({} findings)", snap.fingerprints.len()))
+                        .map_err(Error::Io)
+                })
+            } else if let Some(path) = base {
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => serde_json::from_str::<BaselineSnapshot>(&text)
+                        .map_err(|e| Error::Msg(format!("baseline parse: {e}")))
+                        .and_then(|snap| store.baseline_diff(&snap))
+                        .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+                    Err(e) => Err(Error::Io(e)),
+                }
+            } else {
+                store.doctor().map(|r| serde_json::to_string_pretty(&r).unwrap())
+            }
+        }
+        "intent" => {
+            let task = args[1..].join(" ");
+            if task.trim().is_empty() { Err(Error::Msg("usage: intent <task...>".into())) }
+            else {
+                let intent = classify_intent(&task);
+                Ok(serde_json::to_string_pretty(&json!({
+                    "intent": intent, "schema_errors": validate_intent(&intent)})).unwrap())
+            }
+        }
+        "checkpoint-export" => {
+            // checkpoint-export <run-id> [file]
+            let id: i64 = args.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+            match store.export_run_checkpoint(id) {
+                Ok(cp) => {
+                    let text = serde_json::to_string_pretty(&cp).unwrap();
+                    match args.get(2) {
+                        Some(path) => std::fs::write(path, &text)
+                            .map(|_| format!("checkpoint exported: run {id} stage={} tried={} -> {path}", cp.run.stage, cp.run.tried.len()))
+                            .map_err(Error::Io),
+                        None => Ok(text),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "checkpoint-resume" => {
+            // Human glove only: resume lands paused, human continues.
+            let path = args.get(1).cloned().unwrap_or_default();
+            match std::fs::read_to_string(&path) {
+                Ok(text) => serde_json::from_str::<RunCheckpoint>(&text)
+                    .map_err(|e| Error::Msg(format!("checkpoint parse: {e}")))
+                    .and_then(|cp| store.resume_run_checkpoint(&cp))
+                    .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+                Err(e) => Err(Error::Io(e)),
+            }
+        }
+        "similar-sources" => Ok(serde_json::to_string_pretty(&SIMILAR_SOURCES.iter()
+            .map(|(n, d)| json!({"source": n, "collect": d})).collect::<Vec<_>>()).unwrap()),
+        "similar-report" => {
+            // similar-report <observations.json> [--md]
+            let path = args.get(1).cloned().unwrap_or_default();
+            match std::fs::read_to_string(&path) {
+                Ok(text) => serde_json::from_str::<Vec<SimilarObservation>>(&text)
+                    .map_err(|e| Error::Msg(format!("observations parse: {e}")))
+                    .map(|obs| {
+                        let rep = similar_report(&obs);
+                        if args.iter().any(|a| a == "--md") { rep.markdown.clone() }
+                        else { serde_json::to_string_pretty(&rep).unwrap() }
+                    }),
+                Err(e) => Err(Error::Io(e)),
+            }
+        }
         "fault-test" => run_fault_injection().map(|r| serde_json::to_string_pretty(&r).unwrap()),
         "guardrail" => {
             let text = args[1..].join(" ");
@@ -289,7 +369,7 @@ fn main() {
             let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             store.rollback_skill(id)
         }
-        "help" | "--help" | "-h" => Ok("glovebox commands: seed | seed-reverse | seed-wudi | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort|expand-scope> | stage <run-id> <plan|execute|verify> <note> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | doctor | skill <id> [--budget N] [query] | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | rollback-mcp <id> | rollback-skill <id> | quarantine | review-skill <id> approve|reject | guardrail <text> | fault-test | registry-export [file] | registry-install <file> | registry-uninstall <mcp|skill> <name> | registry-list | config [low-confidence-threshold <0..1|off>] | route [--threshold N] <task> | mcp".into()),
+        "help" | "--help" | "-h" => Ok("glovebox commands: seed | seed-reverse | seed-wudi | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort|expand-scope> | stage <run-id> <plan|execute|verify> <note> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | doctor | skill <id> [--budget N] [query] | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | rollback-mcp <id> | rollback-skill <id> | quarantine | review-skill <id> approve|reject | guardrail <text> | fault-test | registry-export [file] | registry-install <file> | registry-uninstall <mcp|skill> <name> | registry-list | intent <task> | checkpoint-export <run-id> [file] | checkpoint-resume <file> | doctor [--save-baseline <file>|--baseline <file>] | similar-sources | similar-report <observations.json> [--md] | config [low-confidence-threshold <0..1|off>] | route [--threshold N] <task> | mcp".into()),
         other => Err(Error::Msg(format!("unknown command '{other}' (try: glovebox help)"))),
     };
     match result {
@@ -324,7 +404,7 @@ fn tool_defs() -> Value {
         {"name":"route_task","description":"Route a task to ranked (MCP, skill) combinations: bound skills first, same-tag, adjacent-tag exploration. Returns candidates with scores, reasons, explicit no_match flag, guardrail verdict and evidence envelope (coverage/limitations). Generic tier-4 fallback is never a match.",
          "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"confidence_threshold":{"type":"number","description":"low-confidence stop-and-ask threshold 0..1, 0=off; omit to use persisted config"}},"required":["task"]}},
         {"name":"report_outcome","description":"Report a finished run as evidence; updates the (MCP, skill) combination success rate.",
-         "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"mcp_id":{"type":"integer"},"skill_id":{"type":"integer"},"tier":{"type":"integer"},"success":{"type":"boolean"},"detail":{"type":"string"}},"required":["task","mcp_id","skill_id","success"]}},
+         "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"mcp_id":{"type":"integer"},"skill_id":{"type":"integer"},"tier":{"type":"integer"},"success":{"type":"boolean"},"detail":{"type":"string"},"proof_level":{"type":"integer","description":"0 assertion,1 checked,2 executed,3 proven; below 2 does not move combo stats"}},"required":["task","mcp_id","skill_id","success"]}},
         {"name":"start_run","description":"Start a run: pins the top routed (MCP, skill) combination and returns run_id for checkpoints/outcomes.",
          "inputSchema":{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}},
         {"name":"report_checkpoint","description":"Report an execution checkpoint on a run. risk=high pauses the run for human glove intervention; the agent cannot resume it by itself.",
@@ -352,7 +432,13 @@ fn tool_defs() -> Value {
         {"name":"list_registry","description":"List installed registry entries (kind/name/version/status/freshness). Read-only: installing/uninstalling registry entries is human-only in the workbench.",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"list_library","description":"List MCP servers, skills, bindings and pending proposals.",
-         "inputSchema":{"type":"object","properties":{}}}
+         "inputSchema":{"type":"object","properties":{}}},
+        {"name":"classify_intent","description":"Deterministic intent schema classification (category + typed args, validated). Unknown intent invents no match.",
+         "inputSchema":{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}},
+        {"name":"export_checkpoint","description":"Export a run checkpoint (state, tried, stage, frozen scope, events, chain) as checksummed JSON for resume elsewhere. Resuming is human-only in the workbench.",
+         "inputSchema":{"type":"object","properties":{"run_id":{"type":"integer"}},"required":["run_id"]}},
+        {"name":"similar_report","description":"Rank multi-source similar-project observations by real signals (stars/recency/corroboration); uncited rows drop. Observations are host-collected; kernel stays offline.",
+         "inputSchema":{"type":"object","properties":{"observations":{"type":"array","items":{"type":"object"}}},"required":["observations"]}}
     ])
 }
 
@@ -364,13 +450,14 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> std::result::Result<Val
             .map(|r| serde_json::to_value(r).unwrap())
             .map_err(|e| e.to_string()),
         "report_outcome" => store
-            .record_outcome(
+            .record_outcome_proof(
                 &s("task"),
                 args["mcp_id"].as_i64().unwrap_or(0),
                 args["skill_id"].as_i64().unwrap_or(0),
                 args["tier"].as_i64().unwrap_or(1),
                 args["success"].as_bool().unwrap_or(false),
                 &s("detail"),
+                args["proof_level"].as_i64().unwrap_or(2),
             )
             .map(|id| json!({"evidence_id": id}))
             .map_err(|e| e.to_string()),
@@ -436,6 +523,17 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> std::result::Result<Val
             "bindings": store.list_bindings().map_err(|e| e.to_string())?,
             "pending_proposals": store.list_proposals(true).map_err(|e| e.to_string())?,
         })),
+        "classify_intent" => {
+            let intent = classify_intent(&s("task"));
+            Ok(json!({"intent": intent, "schema_errors": validate_intent(&intent)}))
+        }
+        "export_checkpoint" => store.export_run_checkpoint(args["run_id"].as_i64().unwrap_or(0))
+            .map(|cp| serde_json::to_value(cp).unwrap()).map_err(|e| e.to_string()),
+        "similar_report" => {
+            let obs: Vec<SimilarObservation> = serde_json::from_value(args["observations"].clone())
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(similar_report(&obs)).unwrap())
+        }
         other => Err(format!("unknown tool {other}")),
     }
 }
