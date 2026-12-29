@@ -221,6 +221,10 @@ function renderChain() {
                     : "<b>等待选择</b> 换 Skill / 换 MCP / 暂停上报，由你拍板",
     r.top_manual_budget_tokens != null
       ? `<b>预算</b> 首选手册加载约 ${r.top_manual_budget_tokens} tokens` : "",
+    r.intent ? `<b>意图</b> ${esc(r.intent.category)}（置信 ${pct(r.intent.confidence)}）` : "",
+    r.no_match ? `<b>无匹配</b> 没有组合达到匹配标准，通用兜底不算匹配` : "",
+    r.envelope ? `<b>证据</b> proof ${esc(r.envelope.proof_level)} ${esc(r.envelope.proof_label || "")} · ${esc(r.envelope.coverage || "")}` : "",
+    r.top_load_account ? `<b>加载账</b> 用 ${esc(r.top_load_account.used_tokens)}/${esc(r.top_load_account.budget_tokens)} tokens，省 ${esc(r.top_load_account.saved_tokens)}（${Number(r.top_load_account.saved_pct || 0).toFixed(1)}%）` : "",
   ].filter(Boolean).map(t => `<li>${t}</li>`).join("");
 }
 
@@ -342,7 +346,7 @@ function renderRoute() {
     <div class="row"><span class="badge">${esc(TIER_LABEL[c.tier] || ("梯队 " + c.tier))}</span>
       <span class="grow">${esc(c.mcp_name)} ×《${esc(c.skill_name)}》
         ${c.reasons && c.reasons.length ? `<br><span class="muted">${esc(c.reasons.join("；"))}</span>` : ""}</span>
-      <span class="muted">分 ${Number(c.score).toFixed(2)} · 成功率 ${pct(c.combo_success_rate)} · 置信 ${pct(c.confidence)}</span></div>`).join("")
+      <span class="muted">分 ${Number(c.score).toFixed(2)} · 成功率 ${pct(c.combo_success_rate)} · 置信 ${pct(c.confidence)}${c.provenance_status ? ` · 出处 ${esc(c.provenance_status)}` : ""}${c.proof_level != null ? ` · proof ${esc(c.proof_level)}` : ""}</span></div>`).join("")
     : '<p class="muted">没有候选组合。</p>';
   $("route-dropped").innerHTML = r.dropped.length ? `
     <details><summary>被排除的组合（${r.dropped.length}）</summary>

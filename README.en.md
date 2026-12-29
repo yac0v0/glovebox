@@ -59,13 +59,13 @@ Connect a host agent over MCP stdio:
 }
 ```
 
-Workbench MCP tools: `route_task`, `report_checkpoint`, `report_outcome`, `submit_skill_draft`, `propose_add_mcp`, `list_library`.
+Workbench MCP tools (21): `route_task`, `start_run`, `report_checkpoint`, `fail_and_reroute`, `complete_run`, `run_trajectory`, `report_outcome`, `submit_skill_draft`, `propose_add_mcp`, `list_library`, `load_skill`, `doctor`, `guardrail_check`, `fault_injection`, `advance_stage`, `list_registry`, `classify_intent`, `export_checkpoint`, `chain_call`, `replay_skills`, `similar_report`. Intervention, backup/restore and registry install are human-only (CLI/workbench).
 
 Desktop shell: `cd src-tauri && cargo build --release`. Frontend preview: open `frontend/index.html` in a browser (sample data).
 
 ## Status
 
-v0.1 kernel prototype: registry, three-tier tag routing, combination success rates, MCP probing, skill ingestion state machine, AI proposal queue, run evidence, CLI and workbench MCP server are real and tested (`cargo test` green, including a real stdio MCP probe and protocol round-trip). The desktop shell skeleton is in place; three-platform builds are verified by CI. Sample data is a reverse-engineering scenario registration, not connected to a real toolchain.
+v0.1 kernel: registry, three-tier tag routing, combination success rates, stdio+HTTP deep probing (promotion only after a real call), skill ingestion state machine with provenance hard gate, AI proposal queue, run lifecycle with frozen scope/stage gates/checkpoint resume, section loading with token accounting, intent schema, proof levels, registry distribution, replay validation, chain calls (depth<=3, permissions only shrink, traced), multi-process WAL storage with human-only backup/verify/restore, CLI and 21-tool workbench MCP server. Reverse vertical probed live (REA/frida/r2mcp/jadx/GhidraMCP/ReVa); IDA stays trial without a licensed install. `cargo test` 26+1 and fault injection 18/18 locally; see docs/round9-evidence-2026-12-29.md. Desktop shell skeleton is in place; a real Tauri window is not yet verified on the dev machine (missing gdk/webkit).
 
 ## License
 

@@ -59,7 +59,7 @@ cargo build --release -p glovebox
 }
 ```
 
-工作台 MCP 工具：`route_task`、`start_run`、`report_checkpoint`、`fail_and_reroute`、`complete_run`、`run_trajectory`、`report_outcome`、`submit_skill_draft`、`propose_add_mcp`、`list_library`（干预 intervene 只在 CLI/工作台，Agent 不能自批）。
+工作台 MCP 工具（21）：`route_task`、`start_run`、`report_checkpoint`、`fail_and_reroute`、`complete_run`、`run_trajectory`、`report_outcome`、`submit_skill_draft`、`propose_add_mcp`、`list_library`、`load_skill`、`doctor`、`guardrail_check`、`fault_injection`、`advance_stage`、`list_registry`、`classify_intent`、`export_checkpoint`、`chain_call`、`replay_skills`、`similar_report`（intervene/backup/restore/registry-install 只在 CLI/工作台，Agent 不能自批、不能整库导出）。
 
 添加 MCP 与手册：
 
@@ -81,7 +81,7 @@ cd src-tauri && cargo build --release
 
 ## 状态
 
-v0.1 内核：注册表、标签路由、组合成功率、stdio+HTTP MCP 探针（深探针真调用才转正）、Skill 入库状态机、AI 提议队列、run 生命周期与轨迹、CLI 与工作台 MCP server（12 工具）。逆向垂直已真连转正：REA（288 工具）、frida-mcp（13）、r2mcp（33）、jadx-ai-mcp（34）、GhidraMCP（30）、ReVa（86）；IDA 系无正版保持 trial。手册库：逆向 19 本 + 无敌/RAR 逐本审计 54 本安全蒸馏入库、28 本脚本/破解类隔离不可路由。分节加载+token 预算（`skill <id> --budget N`）、`doctor` 自检、路由解释 dropped/budget、requires 核对、低置信停问、证据信封（coverage/limitations）、Skill 安全扫描门+隔离人工复核（`quarantine`/`review-skill`）、显式 `no_match`、确定性护栏、故障注入回归（`fault-test` 15/15）、registry 分发（`registry-export/install/uninstall/list`，装入落 trial/pending_review、pin 校验、降级拒绝）、run scope 冻结哈希（deny-by-default，扩宽只有人 `intervene expand-scope`）、阶段门（spec->plan->execute->verify，complete 须过 verify）、STALE/NOT CHECKED 新鲜度（doctor check_status、route freshness）、加载表省 Token 账（load_table/saved）、意图 schema 层（category+args 校验）、run 断点续跑（checkpoint-export/resume，恢复人类专属）、provenance 硬门（无出处不能批准路由）、proof_level 0-3（断言不刷组合成功率）+ doctor baseline 差分、每日同类多源报告（similar-report，无引用 dropped）已落地，工作台 MCP 19 工具。WASM/私有协议/移动数据层三类自有样例真任务已跑，`eval-reverse` 10/10，`cargo test` 25+1，三平台 CI 全绿。证据见 `docs/probe-evidence-2026-12-28.md`、`docs/audit-tasks-evidence-2026-12-28.md`、`docs/wudi-pack-audit-2026-12-28.md`。桌面壳骨架就绪，三平台构建由 CI 验证。
+v0.1 内核：注册表、标签路由、组合成功率、stdio+HTTP MCP 探针（深探针真调用才转正）、Skill 入库状态机、AI 提议队列、run 生命周期与轨迹、CLI 与工作台 MCP server。逆向垂直已真连转正：REA（288 工具）、frida-mcp（13）、r2mcp（33）、jadx-ai-mcp（34）、GhidraMCP（30）、ReVa（86）；IDA 系无正版保持 trial。手册库：逆向 19 本 + 无敌/RAR 逐本审计 54 本安全蒸馏入库、28 本脚本/破解类隔离不可路由。分节加载+token 预算（`skill <id> --budget N`）、`doctor` 自检、路由解释 dropped/budget、requires 核对、低置信停问、证据信封（coverage/limitations）、Skill 安全扫描门+隔离人工复核（`quarantine`/`review-skill`）、显式 `no_match`、确定性护栏、故障注入回归（`fault-test` 18/18）、registry 分发（`registry-export/install/uninstall/list`，装入落 trial/pending_review、pin 校验、降级拒绝）、run scope 冻结哈希（deny-by-default，扩宽只有人 `intervene expand-scope`）、阶段门（spec->plan->execute->verify，complete 须过 verify）、STALE/NOT CHECKED 新鲜度（doctor check_status、route freshness）、加载表省 Token 账（load_table/saved）、意图 schema 层（category+args 校验）、run 断点续跑（checkpoint-export/resume，恢复人类专属）、provenance 硬门（无出处不能批准路由）、proof_level 0-3（断言不刷组合成功率）+ doctor baseline 差分、每日同类多源报告（similar-report，无引用 dropped）、多进程同库 WAL+busy_timeout、backup/verify-db/restore（人类专属，拒绝覆盖、restore 先快照）、链式调用入口（CLI `chain`+MCP `chain_call`，造假服务器/权限拦截）、回放验证（`replay`：73 本/240 触发 top1 229 top3 236，两本重复通用手册 miss 已点名）已落地，工作台 MCP 21 工具。WASM/私有协议/移动数据层三类自有样例真任务已跑，`eval-reverse` 10/10，`cargo test` 26+1（本地；新代码未推仓，CI 待推后验证）。证据见 `docs/probe-evidence-2026-12-28.md`、`docs/audit-tasks-evidence-2026-12-28.md`、`docs/wudi-pack-audit-2026-12-28.md`。桌面壳骨架就绪，三平台构建由 CI 验证。
 
 路线图：真实工具链垂直验证 → 手册格式开放与多场景 → 手册分享/可信注册表 → 三维视图 → 副经理统一队列。
 

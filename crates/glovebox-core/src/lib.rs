@@ -707,7 +707,69 @@ pub struct DoctorReport {
     /// new approvals are hard-gated). Named, with remediation.
     #[serde(default)]
     pub provenance_missing: Vec<String>,
+    /// Physical DB state (journal mode / integrity / size): the
+    /// library is the user's asset, doctor must say if the file
+    /// itself is damaged, not only if rows look odd.
     #[serde(default)]
+    pub db: DbHealth,
+    #[serde(default)]
+    pub envelope: EvidenceEnvelope,
+}
+
+/// Physical database health: journal mode, integrity_check verdict,
+/// foreign-key violations, page/freelist counts, file size.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DbHealth {
+    pub path: String,
+    pub journal_mode: String,
+    pub integrity: String,
+    pub foreign_key_violations: usize,
+    pub page_count: i64,
+    pub freelist_count: i64,
+    pub file_bytes: u64,
+    pub busy_timeout_ms: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupReport {
+    pub dest: String,
+    pub file_bytes: u64,
+    pub integrity: String,
+    pub mcps: i64,
+    pub skills: i64,
+    pub bindings: i64,
+    pub envelope: EvidenceEnvelope,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreReport {
+    pub source: String,
+    pub dest: String,
+    pub pre_restore_backup: Option<String>,
+    pub integrity: String,
+    pub mcps: i64,
+    pub skills: i64,
+    pub bindings: i64,
+    pub envelope: EvidenceEnvelope,
+}
+/// Replay validation (architecture roadmap): every routable manual's
+/// own trigger phrases are routed as tasks; a manual its own triggers
+/// cannot wake into the top 3 is named, never silently counted good.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplaySkill {
+    pub skill_id: i64,
+    pub skill_name: String,
+    pub triggers_tested: usize,
+    pub top1_hits: usize,
+    pub top3_hits: usize,
+    pub misses: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayReport {
+    pub skills_tested: usize,
+    pub skills_untestable: Vec<String>,
+    pub triggers_tested: usize,
+    pub top1_hits: usize,
+    pub top3_hits: usize,
+    pub per_skill: Vec<ReplaySkill>,
     pub envelope: EvidenceEnvelope,
 }
 
@@ -743,6 +805,7 @@ pub const DEFAULT_SKILL_BUDGET: usize = 2000;
 
 pub struct Store {
     conn: Connection,
+    path: Option<String>,
 }
 
 const SCHEMA: &str = "
@@ -842,15 +905,108 @@ pub fn freshness_of(updated_at: i64, checked: bool) -> &'static str {
 impl Store {
     pub fn open(path: &str) -> Result<Store> {
         let conn = Connection::open(path)?;
+        // The intended shape is multi-process on one file: host-agent
+        // MCP server + CLI glove + desktop shell. WAL lets readers run
+        // during a write; a generous busy_timeout turns lock contention
+        // into waiting instead of "database is locked" failures.
+        conn.busy_timeout(Duration::from_millis(15_000))?;
+        let _ = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0));
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        Ok(Store { conn })
+        Ok(Store { conn, path: Some(path.to_string()) })
     }
     pub fn open_memory() -> Result<Store> {
         let conn = Connection::open_in_memory()?;
+        conn.busy_timeout(Duration::from_millis(15_000))?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        Ok(Store { conn })
+        Ok(Store { conn, path: None })
+    }
+
+    pub fn db_health(&self) -> DbHealth {
+        let one = |sql: &str| -> String {
+            self.conn.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap_or_default()
+        };
+        let num = |sql: &str| -> i64 {
+            self.conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0)
+        };
+        let fk: usize = self.conn.prepare("PRAGMA foreign_key_check")
+            .and_then(|mut st| st.query_map([], |_| Ok(())).map(|rows| rows.count()))
+            .unwrap_or(0);
+        DbHealth {
+            path: self.path.clone().unwrap_or_else(|| ":memory:".into()),
+            journal_mode: one("PRAGMA journal_mode"),
+            integrity: one("PRAGMA integrity_check"),
+            foreign_key_violations: fk,
+            page_count: num("PRAGMA page_count"),
+            freelist_count: num("PRAGMA freelist_count"),
+            file_bytes: self.path.as_ref()
+                .and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0),
+            busy_timeout_ms: num("PRAGMA busy_timeout"),
+        }
+    }
+
+    /// Consistent single-file backup via VACUUM INTO (safe while other
+    /// Glovebox processes hold the DB). Refuses to overwrite: a backup
+    /// command must never destroy the previous backup. The result is
+    /// re-opened read-only and integrity-checked before success.
+    pub fn backup_to(&self, dest: &str) -> Result<BackupReport> {
+        if dest.trim().is_empty() { return msg("usage: backup <file>"); }
+        if std::path::Path::new(dest).exists() {
+            return msg(format!("backup dest {dest} already exists; refusing to overwrite"));
+        }
+        if self.path.as_deref() == Some(dest) {
+            return msg("backup dest is the live database itself");
+        }
+        self.conn.execute("VACUUM INTO ?1", params![dest])?;
+        let (integrity, mcps, skills, bindings) = verify_db_file(dest)?;
+        if integrity != "ok" {
+            return msg(format!("backup written but integrity_check={integrity}; do not trust {dest}"));
+        }
+        self.audit("database", "backup", dest);
+        Ok(BackupReport {
+            dest: dest.to_string(),
+            file_bytes: std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0),
+            integrity, mcps, skills, bindings,
+            envelope: evidence_envelope("backup", dest,
+                format!("VACUUM INTO backup verified: {mcps} MCP, {skills} manuals, {bindings} bindings"),
+                vec!["backup is a point-in-time copy; runs after it are not included".into()]),
+        })
+    }
+
+    /// Replay validation over the live registry (read-only routing).
+    pub fn replay_skills(&self) -> Result<ReplayReport> {
+        let skills = self.list_skills()?;
+        let mut per_skill = Vec::new();
+        let mut untestable = Vec::new();
+        let (mut tt, mut t1, mut t3) = (0usize, 0usize, 0usize);
+        for sk in skills.iter().filter(|x| x.status.routable()) {
+            if sk.triggers.is_empty() {
+                untestable.push(format!("{} (no triggers)", sk.name));
+                continue;
+            }
+            let mut row = ReplaySkill { skill_id: sk.id, skill_name: sk.name.clone(),
+                triggers_tested: 0, top1_hits: 0, top3_hits: 0, misses: vec![] };
+            for trig in &sk.triggers {
+                let route = self.route(trig)?;
+                row.triggers_tested += 1;
+                if route.candidates.first().map(|c| c.skill_id) == Some(sk.id) { row.top1_hits += 1; }
+                if route.candidates.iter().take(3).any(|c| c.skill_id == sk.id) { row.top3_hits += 1; }
+                else { row.misses.push(trig.clone()); }
+            }
+            tt += row.triggers_tested; t1 += row.top1_hits; t3 += row.top3_hits;
+            per_skill.push(row);
+        }
+        per_skill.sort_by(|a, b| a.top3_hits.cmp(&b.top3_hits)
+            .then(a.skill_name.cmp(&b.skill_name)));
+        Ok(ReplayReport {
+            skills_tested: per_skill.len(), skills_untestable: untestable,
+            triggers_tested: tt, top1_hits: t1, top3_hits: t3, per_skill,
+            envelope: evidence_envelope("replay", &format!("{tt}:{t1}:{t3}"),
+                format!("{tt} trigger phrases routed against the live registry; top1 {t1}, top3 {t3}"),
+                vec!["replay proves a manual's own triggers wake it; it does not prove task quality or real MCP execution".into()]),
+        })
     }
 
     fn audit(&self, subject: &str, action: &str, detail: &str) {
@@ -2687,6 +2843,13 @@ impl Store {
         if !counts_verified {
             problems.push("自报计数与 SQL 实算不一致".into());
         }
+        let db = self.db_health();
+        if db.integrity != "ok" {
+            problems.push(format!("数据库 integrity_check={}，先 backup 再 restore/修复", db.integrity));
+        }
+        if db.foreign_key_violations > 0 {
+            problems.push(format!("数据库 foreign_key_check 违规 {} 处", db.foreign_key_violations));
+        }
         let check_status = if !problems.is_empty() { "blocked" }
             else if !not_checked.is_empty() { "not_checked" }
             else if !stale.is_empty() { "stale" } else { "clear" }.to_string();
@@ -2700,7 +2863,7 @@ impl Store {
             skills_isolated: skills.iter().filter(|s| !s.status.routable()).count(),
             bindings: bindings.len(),
             skills_quarantined: skills.iter().filter(|s| s.status == Status::Quarantined).count(),
-            stale, not_checked, check_status, counts_verified, provenance_missing,
+            stale, not_checked, check_status, counts_verified, provenance_missing, db,
             envelope: evidence_envelope("doctor", &format!("{}:{}:{}", mcps.len(), skills.len(), bindings.len()),
                 format!("registry check: {} MCP, {} manuals, {} bindings", mcps.len(), skills.len(), bindings.len()),
                 vec!["doctor checks registry shape, not live MCP health; probe for that".into()]),
@@ -3244,6 +3407,25 @@ impl Store {
     ) -> Result<ChainHop> {
         let run = self.get_run(run_id)?;
         self.verify_scope(&run)?;
+        // A traced hop must name real servers and real permissions:
+        // invented ids / permission words would make the glass lie.
+        let mcps = self.list_mcps()?;
+        for id in [from_mcp, to_mcp] {
+            if !mcps.iter().any(|m| m.id == id) {
+                return msg(format!("chain hop names unknown mcp {id}; register/probe it first"));
+            }
+        }
+        if from_mcp == to_mcp {
+            return msg("chain hop from an MCP to itself is not a chain call");
+        }
+        if permissions.is_empty() {
+            return msg("chain hop needs at least one permission (read|write|destructive)");
+        }
+        let bad: Vec<&String> = permissions.iter()
+            .filter(|p| !["read", "write", "destructive"].contains(&p.as_str())).collect();
+        if !bad.is_empty() {
+            return msg(format!("unknown chain permissions {bad:?} (read|write|destructive)"));
+        }
         if let Some(scope) = &run.scope {
             if !scope.mcp_ids.contains(&to_mcp) {
                 self.run_event(run_id, "scope_blocked",
@@ -3995,6 +4177,61 @@ pub fn similar_report(observations: &[SimilarObservation]) -> SimilarReport {
     }
 }
 
+/// Verify a database file read-only: integrity + Glovebox tables +
+/// counts. Used for backups and before any restore overwrites data.
+pub fn verify_db_file(path: &str) -> Result<(String, i64, i64, i64)> {
+    use rusqlite::OpenFlags;
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_millis(15_000))?;
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    for table in ["mcp_servers", "skills", "bindings", "runs"] {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            params![table], |r| r.get(0))?;
+        if n == 0 { return msg(format!("{path} is not a Glovebox database (missing table {table})")); }
+    }
+    let count = |t: &str| conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0));
+    Ok((integrity, count("mcp_servers")?, count("skills")?, count("bindings")?))
+}
+
+/// Human-only restore: verify the source first, snapshot the current
+/// DB to `<dest>.pre-restore-<ts>` (never silently lose it), then swap.
+/// Other Glovebox processes must be stopped; WAL sidecars are removed
+/// so a stale -wal cannot replay over the restored file.
+pub fn restore_database(dest: &str, source: &str) -> Result<RestoreReport> {
+    if dest == source { return msg("restore source is the live database itself"); }
+    let (integrity, mcps, skills, bindings) = verify_db_file(source)?;
+    if integrity != "ok" {
+        return msg(format!("restore refused: source integrity_check={integrity}"));
+    }
+    let mut pre: Option<String> = None;
+    if std::path::Path::new(dest).exists() {
+        let snap = format!("{dest}.pre-restore-{}", now());
+        let cur = Store::open(dest)?;
+        cur.backup_to(&snap)?;
+        drop(cur);
+        pre = Some(snap);
+    }
+    std::fs::copy(source, dest)?;
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{dest}{suffix}"));
+    }
+    let (integrity2, mcps2, skills2, bindings2) = verify_db_file(dest)?;
+    if integrity2 != "ok" || (mcps2, skills2, bindings2) != (mcps, skills, bindings) {
+        return msg(format!(
+            "restore copied but verification mismatch (integrity={integrity2}); pre-restore snapshot: {}",
+            pre.as_deref().unwrap_or("none")));
+    }
+    Ok(RestoreReport {
+        source: source.to_string(), dest: dest.to_string(),
+        pre_restore_backup: pre, integrity: integrity2,
+        mcps: mcps2, skills: skills2, bindings: bindings2,
+        envelope: evidence_envelope("restore", &format!("{source}->{dest}"),
+            format!("restored {mcps2} MCP, {skills2} manuals, {bindings2} bindings; integrity ok"),
+            vec!["restore replaces the whole library; the pre-restore snapshot is the only way back".into()]),
+    })
+}
+
 // ------------------------------------------- fault injection regression
 //
 // Borrowed: AgentCheck-style fault injection. Runs against an
@@ -4264,6 +4501,56 @@ pub fn run_fault_injection() -> Result<FaultReport> {
             format!("entries={} dropped={} top={} sources={:?}",
                 rep.entries.len(), rep.dropped_uncited.len(),
                 rep.entries.first().map(|e| e.repo.as_str()).unwrap_or("-"), rep.sources_seen));
+    }
+    // 16. Replay: a routable manual's own triggers wake it; triggerless
+    // manuals are named untestable, never counted as passing.
+    {
+        let store = Store::open_memory()?; store.seed_sample()?;
+        let rep = store.replay_skills()?;
+        case("replay_triggers_wake_manuals",
+            rep.triggers_tested > 0 && rep.top3_hits > 0
+                && rep.per_skill.iter().all(|r| r.top3_hits + r.misses.len() == r.triggers_tested),
+            format!("skills={} triggers={} top1={} top3={} untestable={}",
+                rep.skills_tested, rep.triggers_tested, rep.top1_hits, rep.top3_hits,
+                rep.skills_untestable.len()));
+    }
+    // 17. Chain hop cannot invent servers/permissions.
+    {
+        let store = Store::open_memory()?; store.seed_sample()?;
+        let run = store.start_run("逆向授权校验")?;
+        let ghost = store.chain_call(run.id, run.mcp_id, 999_999, &["read".into()]).is_err();
+        let bad_perm = store.chain_call(run.id, 1, 2, &["root".into()]).is_err();
+        let self_hop = store.chain_call(run.id, 1, 1, &["read".into()]).is_err();
+        case("chain_hop_no_invented_servers_or_permissions",
+            ghost && bad_perm && self_hop && store.list_chain(run.id)?.is_empty(),
+            format!("ghost={ghost} bad_perm={bad_perm} self_hop={self_hop}"));
+    }
+    // 18. Backup refuses overwrite; restore verifies + snapshots current.
+    {
+        let dir = std::env::temp_dir().join(format!("glovebox-fault-{}", now()));
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("live.db").to_string_lossy().to_string();
+        let bak = dir.join("bak.db").to_string_lossy().to_string();
+        let store = Store::open(&db)?; store.seed_sample()?;
+        let health = store.db_health();
+        let first = store.backup_to(&bak)?;
+        let overwrite_refused = store.backup_to(&bak).is_err();
+        drop(store);
+        // Damage the live library (delete a manual), then restore.
+        {
+            let s2 = Store::open(&db)?;
+            s2.conn.execute("DELETE FROM skills WHERE id=(SELECT MIN(id) FROM skills)", [])?;
+        }
+        let restored = restore_database(&db, &bak)?;
+        let ok = health.journal_mode == "wal" && health.integrity == "ok"
+            && first.integrity == "ok" && overwrite_refused
+            && restored.skills == first.skills
+            && restored.pre_restore_backup.as_ref()
+                .map(|p| std::path::Path::new(p).exists()).unwrap_or(false);
+        let _ = std::fs::remove_dir_all(&dir);
+        case("backup_restore_verified_no_overwrite", ok,
+            format!("journal={} integrity={} overwrite_refused={overwrite_refused} restored_skills={}",
+                health.journal_mode, health.integrity, restored.skills));
     }
     let passed = cases.iter().filter(|c| c.passed).count();
     Ok(FaultReport {

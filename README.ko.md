@@ -29,10 +29,10 @@ cargo build --release -p glovebox
 ./target/release/glovebox --db glovebox.db route "逆向 SampleApp.exe 找授权校验逻辑"
 ```
 
-호스트 Agent 연결은 MCP stdio로 `glovebox --db <path> mcp`를 지정하세요. 도구: `route_task`, `report_checkpoint`, `report_outcome`, `submit_skill_draft`, `propose_add_mcp`, `list_library`.
+호스트 Agent 연결은 MCP stdio로 `glovebox --db <path> mcp`를 지정하세요. 도구(21): `route_task`, `start_run`, `report_checkpoint`, `fail_and_reroute`, `complete_run`, `run_trajectory`, `report_outcome`, `submit_skill_draft`, `propose_add_mcp`, `list_library`, `load_skill`, `doctor`, `guardrail_check`, `fault_injection`, `advance_stage`, `list_registry`, `classify_intent`, `export_checkpoint`, `chain_call`, `replay_skills`, `similar_report`. 개입·backup/restore·registry install은 인간 전용(CLI/워크벤치)입니다.
 
 ## 상태와 라이선스
 
-v0.1 커널 프로토타입: 레지스트리, 3단계 태그 라우팅, 조합 성공률, MCP 프로브, 스킬 적재 상태 기계, AI 제안 큐, 실행 증거, CLI와 워크벤치 MCP 서버가 실제로 동작하며 `cargo test` 전부 통과했습니다(실제 stdio MCP 프로브와 프로토콜 왕복 테스트 포함). 데스크톱 셸 골격이 준비되어 있고, 3개 플랫폼 빌드는 CI로 검증합니다.
+v0.1 커널: 레지스트리, 3단계 태그 라우팅, 조합 성공률, stdio+HTTP 심층 프로브(실호출 후에만 승격), provenance 하드 게이트 적재 상태 기계, AI 제안 큐, scope 동결·단계 게이트·체크포인트 재개 run, 토큰 회계 분절 로딩, 의도 schema, proof level, registry 배포, 재생 검증, 체인 호출(깊이≤3·권한 축소만·추적), WAL 다중 프로세스 저장과 인간 전용 backup/verify/restore, CLI와 21개 도구 MCP 서버. 역공학 수직은 실연결됨(REA/frida/r2mcp/jadx/GhidraMCP/ReVa), IDA는 정품 환경 없이 trial 유지. `cargo test` 26+1, 장애 주입 18/18(로컬). 상세는 docs/round9-evidence-2026-12-29.md. 데스크톱 실제 창은 미검증(gdk/webkit 부족).
 
 MIT 라이선스. 당신의 라이브러리는 항상 당신의 컴퓨터에 남습니다.

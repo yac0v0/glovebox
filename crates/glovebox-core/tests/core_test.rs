@@ -820,3 +820,46 @@ fn round8_load_intent_checkpoint_provenance_proof_similar() {
     assert_eq!(faults.passed, faults.total, "{:?}", faults.cases);
     assert!(faults.total >= 15);
 }
+
+#[test]
+fn round9_wal_backup_restore_replay_chain_validation() {
+    let dir = std::env::temp_dir().join(format!("glovebox-r9-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("live.db").to_string_lossy().to_string();
+    let bak = dir.join("bak.db").to_string_lossy().to_string();
+    let store = Store::open(&db).unwrap();
+    store.seed_reverse_catalog().unwrap();
+    // Multi-process shape: WAL + busy timeout + physical health.
+    let health = store.db_health();
+    assert_eq!(health.journal_mode, "wal");
+    assert_eq!(health.integrity, "ok");
+    assert_eq!(health.busy_timeout_ms, 15_000);
+    assert!(store.doctor().unwrap().db.integrity == "ok");
+    // Backup verified, overwrite refused, live-as-dest refused.
+    let rep = store.backup_to(&bak).unwrap();
+    assert_eq!((rep.mcps, rep.skills), (9, 19));
+    assert!(store.backup_to(&bak).is_err());
+    assert!(store.backup_to(&db).is_err());
+    // Replay names misses honestly; every trigger accounted for.
+    let replay = store.replay_skills().unwrap();
+    assert!(replay.triggers_tested > 0);
+    assert!(replay.per_skill.iter()
+        .all(|r| r.top3_hits + r.misses.len() == r.triggers_tested));
+    // Chain cannot invent servers/permissions or self-hop.
+    let run = store.start_run("安卓 apk 逆向 jadx 看授权逻辑").unwrap();
+    assert!(store.chain_call(run.id, run.mcp_id, 999_999, &["read".into()]).is_err());
+    assert!(store.chain_call(run.id, 1, 2, &["root".into()]).is_err());
+    assert!(store.chain_call(run.id, 1, 1, &["read".into()]).is_err());
+    assert!(store.chain_call(run.id, 1, 2, &[]).is_err());
+    drop(store);
+    // Restore: corrupt source refused; good source restores + snapshots.
+    let junk = dir.join("junk.db").to_string_lossy().to_string();
+    std::fs::write(&junk, b"not a database").unwrap();
+    assert!(restore_database(&db, &junk).is_err());
+    let restored = restore_database(&db, &bak).unwrap();
+    assert_eq!((restored.mcps, restored.skills), (9, 19));
+    assert!(restored.pre_restore_backup.as_ref()
+        .map(|p| std::path::Path::new(p).exists()).unwrap_or(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}

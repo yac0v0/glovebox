@@ -29,10 +29,10 @@ cargo build --release -p glovebox
 ./target/release/glovebox --db glovebox.db route "逆向 SampleApp.exe 找授权校验逻辑"
 ```
 
-ホスト Agent への接続は MCP stdio で `glovebox --db <path> mcp` を指定してください。ツール：`route_task`、`report_checkpoint`、`report_outcome`、`submit_skill_draft`、`propose_add_mcp`、`list_library`。
+ホスト Agent への接続は MCP stdio で `glovebox --db <path> mcp` を指定してください。ツール（21）：`route_task`、`start_run`、`report_checkpoint`、`fail_and_reroute`、`complete_run`、`run_trajectory`、`report_outcome`、`submit_skill_draft`、`propose_add_mcp`、`list_library`、`load_skill`、`doctor`、`guardrail_check`、`fault_injection`、`advance_stage`、`list_registry`、`classify_intent`、`export_checkpoint`、`chain_call`、`replay_skills`、`similar_report`。介入・backup/restore・registry install は人間専用（CLI/ワークベンチ）。
 
 ## 状態とライセンス
 
-v0.1 カーネルプロトタイプ：レジストリ、三段階タグルーティング、組み合わせ成功率、MCP プローブ、スキル取り込み状態機械、AI 提案キュー、実行証拠、CLI とワークベンチ MCP サーバーは実際に動作し、`cargo test` 全て合格（実際の stdio MCP プローブとプロトコル往復テスト含む）。デスクトップシェルは骨格が用意され、三プラットフォームビルドは CI で検証します。
+v0.1 カーネル：レジストリ、三段階タグルーティング、組み合わせ成功率、stdio+HTTP 深プローブ（実呼び出し後のみ昇格）、provenance 硬門付き取り込み状態機械、AI 提案キュー、scope 凍結・段階門・断点再開付き run、トークン会計付き分節ロード、意図 schema、proof level、registry 配布、回放検証、チェーン呼び出し（深度≤3・権限は縮小のみ・追跡）、WAL 多プロセス保存と人間専用 backup/verify/restore、CLI と 21 ツール MCP サーバー。逆向垂直は実接続済み（REA/frida/r2mcp/jadx/GhidraMCP/ReVa）、IDA は正規環境なしで trial のまま。`cargo test` 26+1、故障注入 18/18（ローカル）。詳細は docs/round9-evidence-2026-12-29.md。デスクトップ実ウィンドウは未検証（gdk/webkit 不足）。
 
 MIT ライセンス。あなたのライブラリは常にあなたのマシンに残ります。

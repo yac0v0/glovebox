@@ -35,6 +35,15 @@ fn db_path(args: &[String]) -> (String, Vec<String>) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (db, args) = db_path(&args);
+    // Restore swaps the DB file: it must run before this process opens
+    // a connection. Human glove only; no MCP tool exists for it.
+    if args.first().map(|x| x.as_str()) == Some("restore") {
+        let src = args.get(1).cloned().unwrap_or_default();
+        match restore_database(&db, &src) {
+            Ok(r) => { println!("{}", serde_json::to_string_pretty(&r).unwrap()); return; }
+            Err(e) => { eprintln!("glovebox: {e}"); std::process::exit(1); }
+        }
+    }
     let store = match Store::open(&db) {
         Ok(s) => s,
         Err(e) => {
@@ -178,6 +187,33 @@ fn main() {
                     }),
                 Err(e) => Err(Error::Io(e)),
             }
+        }
+        "backup" => {
+            // Human glove only: whole-library copy never leaves via MCP.
+            let dest = args.get(1).cloned().unwrap_or_default();
+            store.backup_to(&dest).map(|r| serde_json::to_string_pretty(&r).unwrap())
+        }
+        "verify-db" => {
+            // verify-db [file]  (no file: the live DB)
+            match args.get(1) {
+                Some(path) => verify_db_file(path).map(|(integrity, mcps, skills, bindings)|
+                    serde_json::to_string_pretty(&json!({"path":path,"integrity":integrity,
+                        "mcps":mcps,"skills":skills,"bindings":bindings})).unwrap()),
+                None => Ok(serde_json::to_string_pretty(&store.db_health()).unwrap()),
+            }
+        }
+        "replay" => store.replay_skills()
+            .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+        "chain" => {
+            // chain <run-id> <from-mcp-id> <to-mcp-id> <read,write,...>
+            let id: i64 = args.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let from: i64 = args.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let to: i64 = args.get(3).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let perms: Vec<String> = args.get(4)
+                .map(|x| x.split(',').map(|y| y.trim().to_string()).filter(|y| !y.is_empty()).collect())
+                .unwrap_or_default();
+            store.chain_call(id, from, to, &perms)
+                .map(|h| serde_json::to_string_pretty(&h).unwrap())
         }
         "fault-test" => run_fault_injection().map(|r| serde_json::to_string_pretty(&r).unwrap()),
         "guardrail" => {
@@ -369,7 +405,7 @@ fn main() {
             let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             store.rollback_skill(id)
         }
-        "help" | "--help" | "-h" => Ok("glovebox commands: seed | seed-reverse | seed-wudi | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort|expand-scope> | stage <run-id> <plan|execute|verify> <note> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | doctor | skill <id> [--budget N] [query] | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | rollback-mcp <id> | rollback-skill <id> | quarantine | review-skill <id> approve|reject | guardrail <text> | fault-test | registry-export [file] | registry-install <file> | registry-uninstall <mcp|skill> <name> | registry-list | intent <task> | checkpoint-export <run-id> [file] | checkpoint-resume <file> | doctor [--save-baseline <file>|--baseline <file>] | similar-sources | similar-report <observations.json> [--md] | config [low-confidence-threshold <0..1|off>] | route [--threshold N] <task> | mcp".into()),
+        "help" | "--help" | "-h" => Ok("glovebox commands: seed | seed-reverse | seed-wudi | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort|expand-scope> | stage <run-id> <plan|execute|verify> <note> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | doctor | skill <id> [--budget N] [query] | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | rollback-mcp <id> | rollback-skill <id> | quarantine | review-skill <id> approve|reject | guardrail <text> | fault-test | registry-export [file] | registry-install <file> | registry-uninstall <mcp|skill> <name> | registry-list | intent <task> | checkpoint-export <run-id> [file] | checkpoint-resume <file> | doctor [--save-baseline <file>|--baseline <file>] | similar-sources | similar-report <observations.json> [--md] | config [low-confidence-threshold <0..1|off>] | route [--threshold N] <task> | chain <run-id> <from-mcp> <to-mcp> <read,write> | replay | backup <file> | verify-db [file] | restore <file> | mcp".into()),
         other => Err(Error::Msg(format!("unknown command '{other}' (try: glovebox help)"))),
     };
     match result {
@@ -437,6 +473,10 @@ fn tool_defs() -> Value {
          "inputSchema":{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}},
         {"name":"export_checkpoint","description":"Export a run checkpoint (state, tried, stage, frozen scope, events, chain) as checksummed JSON for resume elsewhere. Resuming is human-only in the workbench.",
          "inputSchema":{"type":"object","properties":{"run_id":{"type":"integer"}},"required":["run_id"]}},
+        {"name":"chain_call","description":"Record an MCP -> MCP chain hop on a run before calling the next server: depth cap 3, permissions only shrink (read|write|destructive), target must be inside the frozen run scope. Every hop is traced on the glass; widening scope is human-only.",
+         "inputSchema":{"type":"object","properties":{"run_id":{"type":"integer"},"from_mcp_id":{"type":"integer"},"to_mcp_id":{"type":"integer"},"permissions":{"type":"array","items":{"type":"string","enum":["read","write","destructive"]}}},"required":["run_id","from_mcp_id","to_mcp_id","permissions"]}},
+        {"name":"replay_skills","description":"Replay validation: route every routable manual's own trigger phrases and report top1/top3 wake rates and misses by name. Read-only; proves triggers wake manuals, not task quality.",
+         "inputSchema":{"type":"object","properties":{}}},
         {"name":"similar_report","description":"Rank multi-source similar-project observations by real signals (stars/recency/corroboration); uncited rows drop. Observations are host-collected; kernel stays offline.",
          "inputSchema":{"type":"object","properties":{"observations":{"type":"array","items":{"type":"object"}}},"required":["observations"]}}
     ])
@@ -529,6 +569,17 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> std::result::Result<Val
         }
         "export_checkpoint" => store.export_run_checkpoint(args["run_id"].as_i64().unwrap_or(0))
             .map(|cp| serde_json::to_value(cp).unwrap()).map_err(|e| e.to_string()),
+        "chain_call" => {
+            let perms: Vec<String> = args["permissions"].as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|y| y.to_string())).collect())
+                .unwrap_or_default();
+            store.chain_call(args["run_id"].as_i64().unwrap_or(0),
+                args["from_mcp_id"].as_i64().unwrap_or(0),
+                args["to_mcp_id"].as_i64().unwrap_or(0), &perms)
+                .map(|h| serde_json::to_value(h).unwrap()).map_err(|e| e.to_string())
+        }
+        "replay_skills" => store.replay_skills()
+            .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
         "similar_report" => {
             let obs: Vec<SimilarObservation> = serde_json::from_value(args["observations"].clone())
                 .map_err(|e| e.to_string())?;
@@ -548,7 +599,13 @@ fn run_mcp_server(store: &Store) {
         };
         let req: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                let r = json!({"jsonrpc":"2.0","id":null,
+                    "error":{"code":-32700,"message":format!("parse error: {e}")}});
+                let _ = writeln!(stdout, "{r}");
+                let _ = stdout.flush();
+                continue;
+            }
         };
         let id = req["id"].clone();
         let method = req["method"].as_str().unwrap_or("");
@@ -556,7 +613,7 @@ fn run_mcp_server(store: &Store) {
             "initialize" => Some(json!({"jsonrpc":"2.0","id":id,"result":{
                 "protocolVersion":"2024-11-05","capabilities":{"tools":{}},
                 "serverInfo":{"name":"glovebox","version":"0.1.0"}}})),
-            "notifications/initialized" => None,
+            m if m.starts_with("notifications/") => None,
             "tools/list" => Some(json!({"jsonrpc":"2.0","id":id,"result":{"tools":tool_defs()}})),
             "tools/call" => {
                 let name = req["params"]["name"].as_str().unwrap_or("");
@@ -569,6 +626,7 @@ fn run_mcp_server(store: &Store) {
                 }
             }
             "ping" => Some(json!({"jsonrpc":"2.0","id":id,"result":{}})),
+            _ if id.is_null() => None,
             _ => Some(
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}}),
             ),

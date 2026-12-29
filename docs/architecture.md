@@ -14,7 +14,7 @@
 
 - **内核与壳解耦**：`glovebox-core` 不依赖 Tauri，CLI、MCP server、桌面壳共用同一内核，可独立测试。
 - **桌面壳**：Tauri 2 + 系统 WebView，兼容性好、体积小；前端零构建原生 Web，浏览器可预览。
-- **存储**：SQLite 单文件，手册库、绑定、路由偏好、失败数据全在本地，可迁移。
+- **存储**：SQLite 单文件（WAL，宿主 MCP+CLI+桌面多进程同库），手册库、绑定、路由偏好、失败数据全在本地，可迁移；`backup`/`restore`/`verify-db` 人类专属，Agent 无此工具。restore 时其他 Glovebox 进程须停。
 
 ## 路由
 
@@ -29,4 +29,6 @@
 
 ## 未做（路线图）
 
-HTTP MCP 探针、回放验证自动化、手册分享与签名注册表、三维视图、副经理统一队列。
+手册分享签名（registry 分发已落地，签名未做）、三维视图、副经理统一队列。
+
+已落地（Round3-9）：stdio+HTTP 深探针、分节加载+加载表省 Token 账、意图 schema、run scope 冻结+阶段门+断点续跑、provenance 硬门、proof_level、registry 分发、回放验证（`replay`）、链式调用入口（CLI `chain` + MCP `chain_call`，深度≤3/权限只缩/留痕）、多进程同库（WAL+busy_timeout 15s）、backup/verify-db/restore（人类专属）。
