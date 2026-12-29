@@ -99,6 +99,23 @@ fn main() {
             store.run_trajectory(id)
         }
         "doctor" => store.doctor().map(|r| serde_json::to_string_pretty(&r).unwrap()),
+        "fault-test" => run_fault_injection().map(|r| serde_json::to_string_pretty(&r).unwrap()),
+        "guardrail" => {
+            let text = args[1..].join(" ");
+            Ok(serde_json::to_string_pretty(&guardrail_check(&text, "task")).unwrap())
+        }
+        "quarantine" => store.list_quarantined().map(|q| serde_json::to_string_pretty(
+            &q.iter().map(|x| json!({"id":x.id,"name":x.name,"status":x.status,
+                "scan": scan_skill_text(&x.name, &x.body)})).collect::<Vec<_>>()).unwrap()),
+        "review-skill" => {
+            // Human glove only: release/reject a quarantined manual.
+            let id: i64 = args.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+            match args.get(2).map(|x| x.as_str()) {
+                Some("approve") => store.review_quarantine(id, true),
+                Some("reject") => store.review_quarantine(id, false),
+                _ => Err(Error::Msg("usage: review-skill <id> approve|reject".into())),
+            }
+        }
         "skill" => {
             // skill <id> [--budget N] [query...]
             let id: i64 = args.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
@@ -231,7 +248,7 @@ fn main() {
             let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             store.rollback_skill(id)
         }
-        "help" | "--help" | "-h" => Ok("glovebox commands: seed | seed-reverse | seed-wudi | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | doctor | skill <id> [--budget N] [query] | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | rollback-mcp <id> | rollback-skill <id> | config [low-confidence-threshold <0..1|off>] | route [--threshold N] <task> | mcp".into()),
+        "help" | "--help" | "-h" => Ok("glovebox commands: seed | seed-reverse | seed-wudi | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | doctor | skill <id> [--budget N] [query] | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | rollback-mcp <id> | rollback-skill <id> | quarantine | review-skill <id> approve|reject | guardrail <text> | fault-test | config [low-confidence-threshold <0..1|off>] | route [--threshold N] <task> | mcp".into()),
         other => Err(Error::Msg(format!("unknown command '{other}' (try: glovebox help)"))),
     };
     match result {
@@ -263,7 +280,7 @@ fn main() {
 
 fn tool_defs() -> Value {
     json!([
-        {"name":"route_task","description":"Route a task to ranked (MCP, skill) combinations: bound skills first, same-tag, adjacent-tag exploration. Returns candidates with scores and reasons.",
+        {"name":"route_task","description":"Route a task to ranked (MCP, skill) combinations: bound skills first, same-tag, adjacent-tag exploration. Returns candidates with scores, reasons, explicit no_match flag, guardrail verdict and evidence envelope (coverage/limitations). Generic tier-4 fallback is never a match.",
          "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"confidence_threshold":{"type":"number","description":"low-confidence stop-and-ask threshold 0..1, 0=off; omit to use persisted config"}},"required":["task"]}},
         {"name":"report_outcome","description":"Report a finished run as evidence; updates the (MCP, skill) combination success rate.",
          "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"mcp_id":{"type":"integer"},"skill_id":{"type":"integer"},"tier":{"type":"integer"},"success":{"type":"boolean"},"detail":{"type":"string"}},"required":["task","mcp_id","skill_id","success"]}},
@@ -284,6 +301,10 @@ fn tool_defs() -> Value {
         {"name":"load_skill","description":"Load a manual by sections within a token budget; query-matching sections first, omitted headings listed.",
          "inputSchema":{"type":"object","properties":{"skill_id":{"type":"integer"},"budget_tokens":{"type":"integer"},"query":{"type":"string"}},"required":["skill_id"]}},
         {"name":"doctor","description":"Registry self-check: counts, orphan bindings, unroutable manuals, active MCPs without tools.",
+         "inputSchema":{"type":"object","properties":{}}},
+        {"name":"guardrail_check","description":"Deterministic guardrail check (no LLM) over task/checkpoint text: injection, exfiltration, secret material, destructive instructions.",
+         "inputSchema":{"type":"object","properties":{"text":{"type":"string"},"context":{"type":"string","enum":["task","checkpoint","proposal","evidence"]}},"required":["text"]}},
+        {"name":"fault_injection","description":"Fault-injection regression on an in-memory seeded registry (never the live DB): MCP disable, quarantine, no_match, low confidence, guardrail, chain widening, exhaustion.",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"list_library","description":"List MCP servers, skills, bindings and pending proposals.",
          "inputSchema":{"type":"object","properties":{}}}
@@ -348,6 +369,13 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> std::result::Result<Val
             args["skill_id"].as_i64().unwrap_or(0),
             args["budget_tokens"].as_u64().unwrap_or(DEFAULT_SKILL_BUDGET as u64) as usize,
             &s("query")).map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
+        "guardrail_check" => {
+            let ctx = s("context");
+            Ok(serde_json::to_value(guardrail_check(&s("text"),
+                if ctx.is_empty() { "task" } else { &ctx })).unwrap())
+        }
+        "fault_injection" => run_fault_injection()
+            .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
         "doctor" => store.doctor()
             .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
         "list_library" => Ok(json!({
