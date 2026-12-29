@@ -113,10 +113,27 @@ fn main() {
                 .map(|r| serde_json::to_string_pretty(&r).unwrap())
         }
         "route" => {
-            let task = args[1..].join(" ");
-            store
-                .route(&task)
+            // route [--threshold <0..1>] <task...>
+            let mut threshold: Option<f64> = None; let mut parts: Vec<String> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--threshold" && i + 1 < args.len() {
+                    threshold = args[i + 1].parse().ok(); i += 2;
+                } else { parts.push(args[i].clone()); i += 1; }
+            }
+            store.route_with_threshold(&parts.join(" "), threshold)
                 .map(|r| serde_json::to_string_pretty(&r).unwrap())
+        }
+        "config" => {
+            // config [low-confidence-threshold <0..1|off>]
+            match (args.get(1).map(|x| x.as_str()), args.get(2)) {
+                (Some("low-confidence-threshold"), Some(v)) => {
+                    let val: f64 = if v == "off" { 0.0 } else { v.parse().unwrap_or(-1.0) };
+                    store.set_confidence_threshold(val)
+                        .map(|_| format!("low_confidence_threshold = {val} (0 = off)"))
+                }
+                _ => Ok(format!("low_confidence_threshold = {} (0 = off)", store.confidence_threshold())),
+            }
         }
         "list" => Ok(serde_json::to_string_pretty(&json!({
             "mcps": store.list_mcps().unwrap_or_default(),
@@ -214,7 +231,7 @@ fn main() {
             let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             store.rollback_skill(id)
         }
-        "help" | "--help" | "-h" => Ok("glovebox commands: seed | seed-reverse | seed-wudi | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | doctor | skill <id> [--budget N] [query] | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | rollback-mcp <id> | rollback-skill <id> | mcp".into()),
+        "help" | "--help" | "-h" => Ok("glovebox commands: seed | seed-reverse | seed-wudi | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | doctor | skill <id> [--budget N] [query] | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | rollback-mcp <id> | rollback-skill <id> | config [low-confidence-threshold <0..1|off>] | route [--threshold N] <task> | mcp".into()),
         other => Err(Error::Msg(format!("unknown command '{other}' (try: glovebox help)"))),
     };
     match result {
@@ -247,7 +264,7 @@ fn main() {
 fn tool_defs() -> Value {
     json!([
         {"name":"route_task","description":"Route a task to ranked (MCP, skill) combinations: bound skills first, same-tag, adjacent-tag exploration. Returns candidates with scores and reasons.",
-         "inputSchema":{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}},
+         "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"confidence_threshold":{"type":"number","description":"low-confidence stop-and-ask threshold 0..1, 0=off; omit to use persisted config"}},"required":["task"]}},
         {"name":"report_outcome","description":"Report a finished run as evidence; updates the (MCP, skill) combination success rate.",
          "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"mcp_id":{"type":"integer"},"skill_id":{"type":"integer"},"tier":{"type":"integer"},"success":{"type":"boolean"},"detail":{"type":"string"}},"required":["task","mcp_id","skill_id","success"]}},
         {"name":"start_run","description":"Start a run: pins the top routed (MCP, skill) combination and returns run_id for checkpoints/outcomes.",
@@ -277,7 +294,7 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> std::result::Result<Val
     let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
     match name {
         "route_task" => store
-            .route(&s("task"))
+            .route_with_threshold(&s("task"), args["confidence_threshold"].as_f64())
             .map(|r| serde_json::to_value(r).unwrap())
             .map_err(|e| e.to_string()),
         "report_outcome" => store

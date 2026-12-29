@@ -541,3 +541,36 @@ fn catalog_names_extraction() {
     assert!(names.contains(&"decompile".to_string()));
     assert!(names.contains(&"rename_function".to_string()));
 }
+
+#[test]
+fn requires_check_and_low_confidence_pause() {
+    let store = Store::open_memory().unwrap();
+    store.seed_reverse_catalog().unwrap();
+    // Give jadx a probed tool list that satisfies decompile_class but not decode_apk.
+    let jadx = store.list_mcps().unwrap().into_iter().find(|m| m.name.contains("jadx")).unwrap();
+    store.set_mcp_status(jadx.id, Status::Active).unwrap();
+    store.upsert_tool(jadx.id, "get_class_source", "decompile class to java").unwrap();
+    let route = store.route("安卓 apk 逆向 jadx 看授权逻辑").unwrap();
+    // catalog-seeded jadx tools satisfy both; apktool lacks decompile_class
+    let apk = route.candidates.iter().find(|c| c.mcp_name.contains("apktool") && c.skill_name.contains("安卓 APK")).unwrap();
+    assert!(apk.requires_met.contains(&"decode_apk".to_string()), "{:?}", apk.requires_met);
+    assert!(apk.requires_missing.contains(&"decompile_class".to_string()), "{:?}", apk.requires_missing);
+    assert!(apk.reasons.iter().any(|r| r.contains("requires未满足")));
+    // doctor surfaces the bound-combo gap
+    let doc = store.doctor().unwrap();
+    assert!(doc.warnings.iter().any(|w| w.contains("requires 未满足")), "{:?}", doc.warnings);
+    // low-confidence: high threshold forces stop-and-ask + paused run
+    store.set_confidence_threshold(0.99).unwrap();
+    let r2 = store.route("安卓 apk 逆向 jadx 看授权逻辑").unwrap();
+    assert!(r2.needs_confirmation && r2.confirmation_reason.contains("停下问人"));
+    let run = store.start_run("安卓 apk 逆向 jadx 看授权逻辑").unwrap();
+    assert_eq!(run.status, "paused");
+    let resumed = store.intervene(run.id, "continue").unwrap();
+    assert_eq!(resumed.status, "running");
+    // switch off: no confirmation even at low confidence
+    store.set_confidence_threshold(0.0).unwrap();
+    assert!(!store.route("安卓 apk 逆向 jadx").unwrap().needs_confirmation);
+    assert!(store.set_confidence_threshold(1.5).is_err());
+    // per-call override beats persisted config
+    assert!(store.route_with_threshold("安卓 apk 逆向 jadx", Some(0.99)).unwrap().needs_confirmation);
+}

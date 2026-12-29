@@ -212,6 +212,14 @@ pub struct Candidate {
     /// shows how much evidence backs this ranking, not just the order.
     /// 0..1, grows with combination runs, shrinks on outer tiers.
     pub confidence: f64,
+    /// Capability check: skill.requires split by whether the MCP's
+    /// probed tool list actually provides it (synonym-aware).
+    /// Unknown (no tool list probed yet) counts as missing with a
+    /// reason, never silently assumed present.
+    #[serde(default)]
+    pub requires_met: Vec<String>,
+    #[serde(default)]
+    pub requires_missing: Vec<String>,
     pub reasons: Vec<String>,
 }
 
@@ -235,6 +243,52 @@ pub struct RouteResult {
     /// the default section budget (see load_skill_sections).
     #[serde(default)]
     pub top_manual_budget_tokens: usize,
+    /// Low-confidence stop-and-ask: true when the top candidate's
+    /// confidence is below the configured threshold (default 0.20,
+    /// switchable via config / route_task argument; 0 = off).
+    /// start_run then creates the run paused for a human decision.
+    #[serde(default)]
+    pub needs_confirmation: bool,
+    #[serde(default)]
+    pub confirmation_reason: String,
+    #[serde(default)]
+    pub confidence_threshold: f64,
+}
+
+/// Synonyms for capability names used in skill.requires, matched
+/// against probed tool names+descriptions (lowercased substring).
+pub fn capability_synonyms(cap: &str) -> &'static [&'static str] {
+    match cap {
+        "decompile" => &["decompile", "decompiler", "jadx", "ghidra", "pseudocode", "反编译"],
+        "decompile_class" => &["decompile", "get_class", "class_source", "jadx", "反编译"],
+        "disassemble" => &["disassemble", "disassembly", "pdf", "pdj", "反汇编", "listing"],
+        "xrefs" => &["xref", "cross_reference", "references_to", "get_xrefs"],
+        "hook_function" => &["hook", "frida", "intercept"],
+        "inspect_behavior" => &["inspect", "audit", "analyze", "analyse", "strings", "exposure", "behavior"],
+        "analyze_binary" => &["analyze", "analyse", "audit", "binary", "open_file", "exposure"],
+        "decode_apk" => &["decode", "apktool", "apk"],
+        "open_file" => &["open_file", "open", "load_binary", "load"],
+        "analyze" => &["analyze", "analyse", "aaa", "audit"],
+        "patch" => &["patch", "write_bytes", "hex_patch", "edit"],
+        _ => &[],
+    }
+}
+
+/// Split requires into (met, missing) given an MCP's probed tools.
+pub fn check_requires(requires: &[String], tools: &[McpTool]) -> (Vec<String>, Vec<String>) {
+    let hay: Vec<String> = tools.iter()
+        .map(|t| format!("{} {}", t.name.to_lowercase(), t.description.to_lowercase()))
+        .collect();
+    let mut met = Vec::new(); let mut missing = Vec::new();
+    for cap in requires {
+        let c = cap.to_lowercase();
+        let mut needles: Vec<&str> = vec![c.as_str()];
+        needles.extend(capability_synonyms(&c));
+        if hay.iter().any(|h| needles.iter().any(|n| h.contains(n))) {
+            met.push(cap.clone());
+        } else { missing.push(cap.clone()); }
+    }
+    (met, missing)
 }
 
 /// One manual section (split on markdown headings) with its
@@ -358,6 +412,8 @@ CREATE TABLE IF NOT EXISTS runs(
 CREATE TABLE IF NOT EXISTS run_events(
   id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, kind TEXT NOT NULL,
   detail TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(
+  key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chain_hops(
   id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, depth INTEGER NOT NULL,
   from_mcp INTEGER NOT NULL, to_mcp INTEGER NOT NULL,
@@ -391,6 +447,27 @@ impl Store {
             "INSERT INTO audit_records(subject,action,detail,created_at) VALUES(?1,?2,?3,?4)",
             params![subject, action, detail, now()],
         );
+    }
+
+    pub fn get_setting(&self, key: &str) -> Option<String> {
+        self.conn.query_row("SELECT value FROM settings WHERE key=?1",
+            params![key], |r| r.get(0)).ok()
+    }
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+            params![key, value])?;
+        self.audit("config", key, value);
+        Ok(())
+    }
+    /// Low-confidence threshold: persisted switch, default 0.20, 0=off.
+    pub fn confidence_threshold(&self) -> f64 {
+        self.get_setting("low_confidence_threshold")
+            .and_then(|v| v.parse().ok()).unwrap_or(0.20)
+    }
+    pub fn set_confidence_threshold(&self, v: f64) -> Result<()> {
+        if !(0.0..=1.0).contains(&v) { return msg("threshold must be 0..1 (0 = off)"); }
+        self.set_setting("low_confidence_threshold", &v.to_string())
     }
 
     // ------------------------------------------------------------ MCP CRUD
@@ -1587,6 +1664,9 @@ impl Store {
     /// priority tags, cost and queue. Reasons are returned so the
     /// workbench can show *why* this order, and the user can override.
     pub fn route(&self, task: &str) -> Result<RouteResult> {
+        self.route_with_threshold(task, None)
+    }
+    pub fn route_with_threshold(&self, task: &str, threshold: Option<f64>) -> Result<RouteResult> {
         if task.trim().is_empty() { return msg("empty task: describe what to do"); }
         let all_mcps = self.list_mcps()?;
         let all_skills = self.list_skills()?;
@@ -1602,6 +1682,8 @@ impl Store {
         let mcps: Vec<McpServer> = all_mcps.into_iter().filter(|m| m.status.routable()).collect();
         let skills: Vec<Skill> = all_skills.into_iter().filter(|s| s.status.routable()).collect();
         let bindings = self.list_bindings()?;
+        let tools_of: std::collections::HashMap<i64, Vec<McpTool>> = mcps.iter()
+            .map(|m| (m.id, self.list_tools(m.id).unwrap_or_default())).collect();
         let binding_of = |mcp_id: i64, skill_id: i64| {
             bindings
                 .iter()
@@ -1763,6 +1845,15 @@ impl Store {
                 let confidence =
                     ((0.3 + 0.7 * evidence_weight) * tier_weight * (0.5 + 0.5 * combo_rate))
                         .clamp(0.0, 1.0);
+                let (requires_met, requires_missing) =
+                    check_requires(&skill.requires, tools_of.get(&mcp.id).map(|v| &v[..]).unwrap_or(&[]));
+                if !requires_missing.is_empty() {
+                    let pen = (requires_missing.len() as f64 * 6.0).min(18.0);
+                    score -= pen;
+                    reasons.push(format!("requires未满足 {} -{pen:.0}", requires_missing.join(",")));
+                } else if !requires_met.is_empty() {
+                    reasons.push(format!("requires已满足 {}{}", requires_met.join(","), if mcp.status == Status::Trial { "（目录工具表，未探针核实）" } else { "" }));
+                }
                 candidates.push(Candidate {
                     mcp_id: mcp.id,
                     mcp_name: mcp.name.clone(),
@@ -1772,6 +1863,8 @@ impl Store {
                     score,
                     combo_success_rate: combo_rate,
                     confidence,
+                    requires_met,
+                    requires_missing,
                     reasons,
                 });
             }
@@ -1816,12 +1909,26 @@ impl Store {
             .and_then(|c| skills.iter().find(|s| s.id == c.skill_id))
             .map(|s| estimate_tokens(&s.body).min(DEFAULT_SKILL_BUDGET))
             .unwrap_or(0);
+        let confidence_threshold = threshold.unwrap_or_else(|| self.confidence_threshold());
+        let (needs_confirmation, confirmation_reason) = match candidates.first() {
+            Some(top) if confidence_threshold > 0.0 && top.confidence < confidence_threshold => (
+                true,
+                format!("首选置信 {:.2} < 阈值 {:.2}（{} ×《{}》tier {}），停下问人",
+                    top.confidence, confidence_threshold, top.mcp_name, top.skill_name, top.tier),
+            ),
+            Some(_) => (false, String::new()),
+            None if confidence_threshold > 0.0 => (true, "无候选组合，停下问人".into()),
+            None => (false, String::new()),
+        };
         Ok(RouteResult {
             task: task.to_string(),
             matched_tags,
             candidates,
             dropped,
             top_manual_budget_tokens,
+            needs_confirmation,
+            confirmation_reason,
+            confidence_threshold,
         })
     }
 
@@ -1891,6 +1998,28 @@ impl Store {
         for m in mcps.iter().filter(|m| m.status == Status::Active) {
             if self.list_tools(m.id).map(|t| t.is_empty()).unwrap_or(true) {
                 warnings.push(format!("MCP「{}」已转正但无工具清单", m.name));
+            }
+        }
+        // requires vs probed tools: bound combo whose MCP tool list
+        // cannot provide the manual's capabilities is a warning
+        // (unknown tool list = not probed, stated as such).
+        for b in &bindings {
+            if let (Some(m), Some(s)) = (
+                mcps.iter().find(|m| m.id == b.mcp_id),
+                skills.iter().find(|s| s.id == b.skill_id),
+            ) {
+                if s.requires.is_empty() || !s.status.routable() { continue; }
+                let tools = self.list_tools(m.id).unwrap_or_default();
+                if tools.is_empty() {
+                    if m.status == Status::Active {
+                        warnings.push(format!("绑定 {}×《{}》requires {:?} 未核对：MCP 无工具清单", m.name, s.name, s.requires));
+                    }
+                    continue;
+                }
+                let (_, missing) = check_requires(&s.requires, &tools);
+                if !missing.is_empty() {
+                    warnings.push(format!("绑定 {}×《{}》requires 未满足（按现有工具清单）：{}（工具 {} 个，探针后以实测清单为准）", m.name, s.name, missing.join(","), tools.len()));
+                }
             }
         }
         if mcps.iter().all(|m| m.status != Status::Active) {
@@ -2131,12 +2260,16 @@ impl Store {
             .candidates
             .first()
             .ok_or_else(|| Error::Msg("no routable combination for task".into()))?;
+        let status = if route.needs_confirmation { "paused" } else { "running" };
         self.conn.execute(
-            "INSERT INTO runs(task,mcp_id,skill_id,tier,status,tried,created_at) VALUES(?1,?2,?3,?4,'running',?5,?6)",
-            params![task, top.mcp_id, top.skill_id, top.tier, format!("{}:{}", top.mcp_id, top.skill_id), now()],
+            "INSERT INTO runs(task,mcp_id,skill_id,tier,status,tried,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![task, top.mcp_id, top.skill_id, top.tier, status, format!("{}:{}", top.mcp_id, top.skill_id), now()],
         )?;
         let id = self.conn.last_insert_rowid();
         self.run_event(id, "started", &format!("{} + {} (tier {})", top.mcp_name, top.skill_name, top.tier));
+        if route.needs_confirmation {
+            self.run_event(id, "paused", &route.confirmation_reason);
+        }
         self.get_run(id)
     }
 
