@@ -643,6 +643,27 @@ impl Store {
     /// AI may propose adding an MCP; it may never add one itself.
     /// Proposals land in the audit queue for the user to approve.
     pub fn propose(&self, kind: &str, title: &str, payload: &str, reason: &str) -> Result<i64> {
+        // Admission gate: known kinds, non-empty fields, add_mcp payload
+        // must carry name+command. AI proposals never enter unvalidated.
+        if !matches!(kind, "add_mcp" | "skill_draft") {
+            return msg(format!("admission: unknown proposal kind {kind}"));
+        }
+        if title.trim().is_empty() || payload.trim().is_empty() || reason.trim().is_empty() {
+            return msg("admission: title, payload and reason are required");
+        }
+        if kind == "add_mcp" {
+            let v: serde_json::Value = serde_json::from_str(payload)
+                .map_err(|e| Error::Msg(format!("admission: add_mcp payload not JSON: {e}")))?;
+            if v["name"].as_str().unwrap_or("").trim().is_empty()
+                || v["command"].as_str().unwrap_or("").trim().is_empty() {
+                return msg("admission: add_mcp payload needs non-empty name and command");
+            }
+        }
+        // Idempotent: identical pending proposal returns existing id.
+        if let Some(existing) = self.list_proposals(true)?.into_iter()
+            .find(|p| p.kind == kind && p.title == title && p.payload == payload) {
+            return Ok(existing.id);
+        }
         self.conn.execute(
             "INSERT INTO proposals(kind,title,payload,reason,created_at) VALUES(?1,?2,?3,?4,?5)",
             params![kind, title, payload, reason, now()],
@@ -681,6 +702,9 @@ impl Store {
             .into_iter()
             .find(|p| p.id == id)
             .ok_or_else(|| Error::Msg(format!("proposal {id} not found")))?;
+        if p.status == "approved" {
+            return Ok(format!("proposal {id} already approved (idempotent, no duplicate)"));
+        }
         if p.status != "pending" {
             return msg(format!("proposal {id} already {}", p.status));
         }
@@ -699,8 +723,13 @@ impl Store {
                             .collect()
                     })
                     .unwrap_or_default();
-                let mid = self.add_mcp(name, transport, command, &tags, Status::Trial)?;
-                format!("mcp {mid} added as trial")
+                if let Some(existing) = self.list_mcps()?.into_iter()
+                    .find(|m| m.name == name && m.command == command) {
+                    format!("mcp {} already registered (idempotent)", existing.id)
+                } else {
+                    let mid = self.add_mcp(name, transport, command, &tags, Status::Trial)?;
+                    format!("mcp {mid} added as trial")
+                }
             }
             "skill_draft" => {
                 let skill = parse_skill_md(&p.payload, "ai_draft")?;
@@ -718,12 +747,39 @@ impl Store {
     }
 
     pub fn reject_proposal(&self, id: i64) -> Result<()> {
+        let p = self.list_proposals(false)?.into_iter().find(|p| p.id == id)
+            .ok_or_else(|| Error::Msg(format!("proposal {id} not found")))?;
+        if p.status == "rejected" { return Ok(()); } // idempotent
+        if p.status == "approved" {
+            return msg(format!("proposal {id} already approved; use rollback instead"));
+        }
         self.conn.execute(
             "UPDATE proposals SET status='rejected' WHERE id=?1 AND status='pending'",
             params![id],
         )?;
         self.audit(&format!("proposal:{id}"), "proposal_rejected", "");
         Ok(())
+    }
+}
+
+impl Store {
+    /// Rollback: disable an MCP (stops routing, keeps evidence/bindings).
+    pub fn rollback_mcp(&self, id: i64) -> Result<String> {
+        let m = self.list_mcps()?.into_iter().find(|m| m.id == id)
+            .ok_or_else(|| Error::Msg(format!("mcp {id} not found")))?;
+        if m.status == Status::Disabled { return Ok(format!("mcp {id} already disabled (idempotent)")); }
+        self.set_mcp_status(id, Status::Disabled)?;
+        self.audit(&m.name, "rollback", "disabled by human");
+        Ok(format!("mcp {id} {} rolled back -> disabled", m.name))
+    }
+    /// Rollback: send a manual back to pending_review (stops routing).
+    pub fn rollback_skill(&self, id: i64) -> Result<String> {
+        let s = self.list_skills()?.into_iter().find(|s| s.id == id)
+            .ok_or_else(|| Error::Msg(format!("skill {id} not found")))?;
+        if s.status == Status::PendingReview { return Ok(format!("skill {id} already pending_review (idempotent)")); }
+        self.set_skill_status(id, Status::PendingReview)?;
+        self.audit(&s.name, "rollback", "back to pending_review");
+        Ok(format!("skill {id} {} rolled back -> pending_review", s.name))
     }
 }
 
@@ -992,6 +1048,21 @@ pub struct ProbeResult {
     /// list tools statically even when their host app is down, so
     /// tools/list alone must never promote them.
     pub deep: Option<DeepProbe>,
+    /// Server declared capabilities.tools.listChanged: tool set can
+    /// grow after connect (lazy group loading, e.g. GhidraMCP 7.x).
+    /// Clients ignoring the notification must re-list or disable lazy.
+    #[serde(default)]
+    pub list_changed: bool,
+    /// A search_tools-style catalog tool is present: tools/list is a
+    /// subset, full catalog discoverable on demand.
+    #[serde(default)]
+    pub lazy_catalog: bool,
+    /// Tool names found via search_tools catalog probe (may exceed
+    /// tools/list when lazy). Empty when no catalog tool.
+    #[serde(default)]
+    pub catalog_tools: Vec<String>,
+    #[serde(default)]
+    pub probe_notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1104,9 +1175,48 @@ fn finish_probe(server_name: String, server_version: String,
         tools,
         latency_ms: started.elapsed().as_millis() as u64,
         deep: None,
+        list_changed: false,
+        lazy_catalog: false,
+        catalog_tools: Vec::new(),
+        probe_notes: Vec::new(),
     }
 }
 
+fn list_changed_declared(init_resp: &serde_json::Value) -> bool {
+    init_resp["result"]["capabilities"]["tools"]["listChanged"].as_bool().unwrap_or(false)
+}
+/// Extract catalog tool names from a search_tools tools/call response:
+/// structuredContent / text JSON arrays of {name}, or plain lines.
+pub fn extract_catalog_names(resp: &serde_json::Value) -> Vec<String> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let Some(n) = m.get("name").and_then(|x| x.as_str()) {
+                    if !n.is_empty() && !out.contains(&n.to_string()) { out.push(n.to_string()); }
+                }
+                for x in m.values() { walk(x, out); }
+            }
+            serde_json::Value::Array(a) => for x in a { walk(x, out); },
+            serde_json::Value::String(t) => {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(t) { walk(&parsed, out); }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&resp["result"], &mut out);
+    out
+}
+fn annotate_lazy(probe: &mut ProbeResult, list_changed: bool) {
+    probe.list_changed = list_changed;
+    probe.lazy_catalog = probe.tools.iter().any(|(n,_,_)| n=="search_tools");
+    if probe.lazy_catalog {
+        probe.probe_notes.push("lazy catalog: tools/list is a subset; search_tools discovers full catalog, load groups on demand".into());
+        if !list_changed {
+            probe.probe_notes.push("WARNING: search_tools present but listChanged not declared; clients ignoring tools/list_changed may miss loaded groups - re-list after load or use --no-lazy".into());
+        }
+    }
+}
 fn init_request() -> serde_json::Value {
     serde_json::json!({
         "jsonrpc":"2.0","id":1,"method":"initialize",
@@ -1182,6 +1292,16 @@ pub fn probe_stdio_mcp_deep(command_line: &str, timeout: Duration,
         stdin.flush()?;
         let tools_resp = wait_id(&rx, 2)?;
         let mut probe = finish_probe(server_name, server_version, extract_tools(&tools_resp), started);
+        annotate_lazy(&mut probe, list_changed_declared(&init_resp));
+        if probe.lazy_catalog {
+            let _ = writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_tools","arguments":{"query":"","limit":500}}}));
+            let _ = stdin.flush();
+            match wait_id(&rx, 4) {
+                Ok(resp) => { probe.catalog_tools = extract_catalog_names(&resp);
+                    probe.probe_notes.push(format!("search_tools catalog probe: {} names", probe.catalog_tools.len())); }
+                Err(e) => probe.probe_notes.push(format!("search_tools catalog probe failed: {e}")),
+            }
+        }
         if let Some((tool, args)) = &deep {
             writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":tool,"arguments":args}}))?;
             stdin.flush()?;
@@ -1347,6 +1467,20 @@ pub fn probe_http_mcp_deep(url: &str, timeout: Duration,
         return msg(format!("MCP error response: {err}"));
     }
     let mut probe = finish_probe(server_name, server_version, extract_tools(&tools_resp), started);
+    annotate_lazy(&mut probe, list_changed_declared(&init_resp));
+    if probe.lazy_catalog {
+        let call = http_post_json(&host, port, &path, session,
+            &serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_tools","arguments":{"query":"","limit":500}}}), timeout);
+        match call {
+            Ok(r) if r.status < 400 => match find_rpc_response(&r.body, 4) {
+                Some(resp) => { probe.catalog_tools = extract_catalog_names(&resp);
+                    probe.probe_notes.push(format!("search_tools catalog probe: {} names", probe.catalog_tools.len())); }
+                None => probe.probe_notes.push("search_tools catalog probe: no response".into()),
+            },
+            Ok(r) => probe.probe_notes.push(format!("search_tools catalog probe: HTTP {}", r.status)),
+            Err(e) => probe.probe_notes.push(format!("search_tools catalog probe failed: {e}")),
+        }
+    }
     if let Some((tool, args)) = &deep {
         let call = http_post_json(&host, port, &path, session,
             &serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":tool,"arguments":args}}), timeout);
@@ -1453,6 +1587,7 @@ impl Store {
     /// priority tags, cost and queue. Reasons are returned so the
     /// workbench can show *why* this order, and the user can override.
     pub fn route(&self, task: &str) -> Result<RouteResult> {
+        if task.trim().is_empty() { return msg("empty task: describe what to do"); }
         let all_mcps = self.list_mcps()?;
         let all_skills = self.list_skills()?;
         let mut dropped: Vec<DroppedCandidate> = Vec::new();

@@ -206,13 +206,32 @@ fn main() {
             run_mcp_server(&store);
             return;
         }
-        _ => Ok("glovebox commands: seed | seed-reverse | seed-wudi | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | doctor | skill <id> [--budget N] [query] | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | mcp".into()),
+        "rollback-mcp" => {
+            let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            store.rollback_mcp(id)
+        }
+        "rollback-skill" => {
+            let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            store.rollback_skill(id)
+        }
+        "help" | "--help" | "-h" => Ok("glovebox commands: seed | seed-reverse | seed-wudi | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | doctor | skill <id> [--budget N] [query] | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | rollback-mcp <id> | rollback-skill <id> | mcp".into()),
+        other => Err(Error::Msg(format!("unknown command '{other}' (try: glovebox help)"))),
     };
     match result {
-        Ok(out) => println!("{out}"),
+        Ok(out) => {
+            // Broken pipe (e.g. `glovebox list | head`) is not a crash.
+            use std::io::Write as _;
+            let mut so = std::io::stdout().lock();
+            match writeln!(so, "{out}").and_then(|_| so.flush()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
+                Err(e) => { eprintln!("glovebox: {e}"); std::process::exit(1); }
+            }
+        }
         Err(e) => {
             eprintln!("glovebox: {e}");
-            std::process::exit(1);
+            let code = if e.to_string().starts_with("unknown command") { 2 } else { 1 };
+            std::process::exit(code);
         }
     }
 }

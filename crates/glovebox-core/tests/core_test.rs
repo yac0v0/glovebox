@@ -124,8 +124,9 @@ fn ai_proposal_queue_requires_user_approval() {
     let mcps = s.list_mcps().unwrap();
     assert_eq!(mcps.len(), 1);
     assert_eq!(mcps[0].status, Status::Trial);
-    // Double approval is rejected.
-    assert!(s.approve_proposal(pid).is_err());
+    // Double approval is idempotent: no duplicate MCP.
+    assert!(s.approve_proposal(pid).unwrap().contains("idempotent"));
+    assert_eq!(s.list_mcps().unwrap().len(), 1);
 }
 
 #[test]
@@ -498,4 +499,45 @@ fn one_success_does_not_pollute_unrelated_route() {
     let after = store.route("固件镜像审计 firmware 字符串 熵").unwrap();
     assert_eq!(after.candidates.first().unwrap().skill_name, top_before,
         "top changed {:?} -> {:?}", top_before, after.candidates.first().map(|c| &c.skill_name));
+}
+
+#[test]
+fn admission_idempotency_rollback_empty_task() {
+    let store = Store::open_memory().unwrap();
+    assert!(store.route("").is_err());
+    assert!(store.route("   ").is_err());
+    assert!(store.start_run("").is_err());
+    // admission gate
+    assert!(store.propose("bogus", "x", "{}", "r").is_err());
+    assert!(store.propose("add_mcp", "x", "{}", "r").is_err());
+    assert!(store.propose("add_mcp", "x", "{\"name\":\"a\"}", "r").is_err());
+    assert!(store.propose("add_mcp", "", "{\"name\":\"a\",\"command\":\"b\"}", "r").is_err());
+    let payload = "{\"name\":\"demo-mcp\",\"transport\":\"stdio\",\"command\":\"demo --stdio\",\"tags\":[\"逆向\"]}";
+    let id1 = store.propose("add_mcp", "demo-mcp", payload, "need it").unwrap();
+    let id2 = store.propose("add_mcp", "demo-mcp", payload, "need it").unwrap();
+    assert_eq!(id1, id2, "identical pending proposal is idempotent");
+    let out = store.approve_proposal(id1).unwrap();
+    assert!(out.contains("added as trial"), "{out}");
+    let out2 = store.approve_proposal(id1).unwrap();
+    assert!(out2.contains("idempotent"), "{out2}");
+    assert_eq!(store.list_mcps().unwrap().iter().filter(|m| m.name=="demo-mcp").count(), 1);
+    assert!(store.reject_proposal(id1).is_err(), "approved cannot reject");
+    // rollback mcp idempotent
+    let mid = store.list_mcps().unwrap()[0].id;
+    assert!(store.rollback_mcp(mid).unwrap().contains("disabled"));
+    assert!(store.rollback_mcp(mid).unwrap().contains("idempotent"));
+    assert!(store.rollback_mcp(99999).is_err());
+    // rollback skill
+    store.seed_reverse_catalog().unwrap();
+    let sid = store.list_skills().unwrap().iter().find(|s| s.status.routable()).unwrap().id;
+    assert!(store.rollback_skill(sid).unwrap().contains("pending_review"));
+    assert!(store.rollback_skill(sid).unwrap().contains("idempotent"));
+}
+
+#[test]
+fn catalog_names_extraction() {
+    let resp = serde_json::json!({"result":{"content":[{"type":"text","text":"[{\"name\":\"decompile\"},{\"name\":\"rename_function\"}]"}]}});
+    let names = extract_catalog_names(&resp);
+    assert!(names.contains(&"decompile".to_string()));
+    assert!(names.contains(&"rename_function".to_string()));
 }

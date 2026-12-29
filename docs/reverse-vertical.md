@@ -9,8 +9,8 @@
 |---|---|---|---|
 | GhidraMCP (LaurieWired) | github.com/LaurieWired/GhidraMCP | decompile/list_methods/strings/xrefs/rename，约14工具，~10k★ | Ghidra 插件+Python 桥，本地 HTTP 无鉴权须绑 127.0.0.1；二进制字符串可带提示注入 |
 | ReVa | github.com/cyberkaida/reverse-engineering-assistant | Ghidra MCP，小工具+上下文碎片，86 工具 | **已深探针转正**（v7.3.2 headless stdio `uvx --from reverse-engineering-assistant mcp-reva`；需 GHIDRA_INSTALL_DIR+匹配扩展+JDK21；GUI assistant 模式 http 8080 为备选未探） |
-| ida-pro-mcp (mrexodia) | github.com/mrexodia/ida-pro-mcp | 约50工具 decompile/disasm/xrefs/patch/py_eval，~13k★ | 需正版 IDA，13337/mcp |
-| IDA MCP 官方 | github.com/HexRaysSA/ida-mcp | 官方 IDA MCP | Hex-Rays 出品 |
+| ida-pro-mcp (mrexodia) [trial，未探针] | github.com/mrexodia/ida-pro-mcp | 约50工具 decompile/disasm/xrefs/patch/py_eval，~13k★ | 需正版 IDA，13337/mcp |
+| IDA MCP 官方 [trial，未探针] | github.com/HexRaysSA/ida-mcp | 官方 IDA MCP | Hex-Rays 出品 |
 | jadx-ai-mcp + jadx-mcp-server | github.com/zinja-coder/jadx-ai-mcp | JADX-GUI 插件，rename/xref/debug，~3k★ | 适配器 34 工具 |
 | apktool-mcp-server | github.com/zinja-coder/apktool-mcp-server | decode/rebuild APK | Android 套件一员 |
 | frida-mcp (dnakov) | github.com/dnakov/frida-mcp | Frida stdio MCP，动态 hook | 执行目标进程，高风险检查点 |
