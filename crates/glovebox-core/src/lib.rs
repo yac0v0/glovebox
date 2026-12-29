@@ -128,6 +128,8 @@ pub struct McpServer {
     pub success_rate: f64,
     pub avg_cost: f64,
     pub queue_len: i64,
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +157,8 @@ pub struct Skill {
     pub body: String,
     pub content_hash: String,
     pub source: String, // manual | ai_draft | import | builtin
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -359,6 +363,9 @@ pub struct Candidate {
     #[serde(default)]
     pub requires_missing: Vec<String>,
     pub reasons: Vec<String>,
+    /// fresh | stale (>60d since update/probe) | not_checked (never probed)
+    #[serde(default)]
+    pub freshness: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,6 +520,20 @@ pub struct DoctorReport {
     pub bindings: usize,
     #[serde(default)]
     pub skills_quarantined: usize,
+    /// STALE entries (borrowed: app-store-compliance freshness):
+    /// routable entries untouched >60 days need re-probe/re-review.
+    #[serde(default)]
+    pub stale: Vec<String>,
+    /// Explicit NOT CHECKED state: never probed / never reviewed,
+    /// never silently read as clear.
+    #[serde(default)]
+    pub not_checked: Vec<String>,
+    /// blocked | not_checked | stale | clear (clear != guaranteed ok)
+    #[serde(default)]
+    pub check_status: String,
+    /// Self-reported counts recomputed via SQL and compared.
+    #[serde(default)]
+    pub counts_verified: bool,
     pub problems: Vec<String>,
     pub warnings: Vec<String>,
     #[serde(default)]
@@ -533,7 +554,8 @@ CREATE TABLE IF NOT EXISTS mcp_servers(
   command TEXT NOT NULL, version TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
   tags TEXT NOT NULL DEFAULT '', priority_tag INTEGER NOT NULL DEFAULT 0,
   snapshot_hash TEXT NOT NULL DEFAULT '', success_rate REAL NOT NULL DEFAULT 0.5,
-  avg_cost REAL NOT NULL DEFAULT 1.0, queue_len INTEGER NOT NULL DEFAULT 0);
+  avg_cost REAL NOT NULL DEFAULT 1.0, queue_len INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS mcp_tools(
   id INTEGER PRIMARY KEY, mcp_id INTEGER NOT NULL, name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '', risk TEXT NOT NULL DEFAULT 'read',
@@ -544,7 +566,8 @@ CREATE TABLE IF NOT EXISTS skills(
   tags TEXT NOT NULL DEFAULT '', priority_tag INTEGER NOT NULL DEFAULT 0,
   requires TEXT NOT NULL DEFAULT '', acceptance TEXT NOT NULL DEFAULT '',
   fallback TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
-  content_hash TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'manual');
+  content_hash TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'manual',
+  updated_at INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS bindings(
   mcp_id INTEGER NOT NULL, skill_id INTEGER NOT NULL,
   priority INTEGER NOT NULL DEFAULT 0, runs INTEGER NOT NULL DEFAULT 0,
@@ -564,7 +587,9 @@ CREATE TABLE IF NOT EXISTS runs(
   id INTEGER PRIMARY KEY, task TEXT NOT NULL, mcp_id INTEGER NOT NULL,
   skill_id INTEGER NOT NULL, tier INTEGER NOT NULL DEFAULT 1,
   status TEXT NOT NULL DEFAULT 'running', tried TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL);
+  created_at INTEGER NOT NULL, stage TEXT NOT NULL DEFAULT 'spec',
+  scope_json TEXT NOT NULL DEFAULT '', scope_hash TEXT NOT NULL DEFAULT '',
+  scope_version INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS run_events(
   id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, kind TEXT NOT NULL,
   detail TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
@@ -586,15 +611,45 @@ fn split_csv(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// Add columns to pre-existing DBs (CREATE TABLE IF NOT EXISTS does
+/// not alter). Legacy rows keep updated_at=0 = unknown, never fresh.
+fn migrate(conn: &Connection) -> Result<()> {
+    for (table, col, ddl) in [
+        ("mcp_servers", "updated_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("skills", "updated_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("runs", "stage", "TEXT NOT NULL DEFAULT 'spec'"),
+        ("runs", "scope_json", "TEXT NOT NULL DEFAULT ''"),
+        ("runs", "scope_hash", "TEXT NOT NULL DEFAULT ''"),
+        ("runs", "scope_version", "INTEGER NOT NULL DEFAULT 1"),
+    ] {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<_, _>>()?;
+        if !cols.iter().any(|c| c == col) {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Freshness window (borrowed: app-store-compliance 60-day STALE).
+pub const STALE_AFTER_SECS: i64 = 60 * 24 * 3600;
+pub fn freshness_of(updated_at: i64, checked: bool) -> &'static str {
+    if !checked { return "not_checked"; }
+    if updated_at > 0 && now() - updated_at > STALE_AFTER_SECS { "stale" } else { "fresh" }
+}
+
 impl Store {
     pub fn open(path: &str) -> Result<Store> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Store { conn })
     }
     pub fn open_memory() -> Result<Store> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Store { conn })
     }
 
@@ -637,8 +692,8 @@ impl Store {
         status: Status,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO mcp_servers(name,transport,command,status,tags) VALUES(?1,?2,?3,?4,?5)",
-            params![name, transport, command, status.as_str(), join_csv(tags)],
+            "INSERT INTO mcp_servers(name,transport,command,status,tags,updated_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![name, transport, command, status.as_str(), join_csv(tags), now()],
         )?;
         let id = self.conn.last_insert_rowid();
         self.audit(name, "mcp_added", status.as_str());
@@ -647,8 +702,8 @@ impl Store {
 
     pub fn set_mcp_status(&self, id: i64, status: Status) -> Result<()> {
         self.conn.execute(
-            "UPDATE mcp_servers SET status=?1 WHERE id=?2",
-            params![status.as_str(), id],
+            "UPDATE mcp_servers SET status=?1, updated_at=?3 WHERE id=?2",
+            params![status.as_str(), id, now()],
         )?;
         self.audit(&format!("mcp:{id}"), "status", status.as_str());
         Ok(())
@@ -674,7 +729,7 @@ impl Store {
 
     pub fn list_mcps(&self) -> Result<Vec<McpServer>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,name,transport,command,version,status,tags,priority_tag,snapshot_hash,success_rate,avg_cost,queue_len FROM mcp_servers ORDER BY id",
+            "SELECT id,name,transport,command,version,status,tags,priority_tag,snapshot_hash,success_rate,avg_cost,queue_len,updated_at FROM mcp_servers ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(McpServer {
@@ -690,6 +745,7 @@ impl Store {
                 success_rate: r.get(9)?,
                 avg_cost: r.get(10)?,
                 queue_len: r.get(11)?,
+                updated_at: r.get(12)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -715,8 +771,8 @@ impl Store {
 
     pub fn add_skill(&self, s: &Skill) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO skills(name,version,status,triggers,anti_triggers,tags,priority_tag,requires,acceptance,fallback,body,content_hash,source)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            "INSERT INTO skills(name,version,status,triggers,anti_triggers,tags,priority_tag,requires,acceptance,fallback,body,content_hash,source,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
                 s.name,
                 s.version,
@@ -730,7 +786,8 @@ impl Store {
                 s.fallback,
                 s.body,
                 content_hash(&s.body),
-                s.source
+                s.source,
+                if s.updated_at > 0 { s.updated_at } else { now() }
             ],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -740,8 +797,8 @@ impl Store {
 
     pub fn set_skill_status(&self, id: i64, status: Status) -> Result<()> {
         self.conn.execute(
-            "UPDATE skills SET status=?1 WHERE id=?2",
-            params![status.as_str(), id],
+            "UPDATE skills SET status=?1, updated_at=?3 WHERE id=?2",
+            params![status.as_str(), id, now()],
         )?;
         self.audit(&format!("skill:{id}"), "status", status.as_str());
         Ok(())
@@ -757,7 +814,7 @@ impl Store {
 
     pub fn list_skills(&self) -> Result<Vec<Skill>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,name,version,status,triggers,anti_triggers,tags,priority_tag,requires,acceptance,fallback,body,content_hash,source FROM skills ORDER BY id",
+            "SELECT id,name,version,status,triggers,anti_triggers,tags,priority_tag,requires,acceptance,fallback,body,content_hash,source,updated_at FROM skills ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Skill {
@@ -775,6 +832,7 @@ impl Store {
                 body: r.get(11)?,
                 content_hash: r.get(12)?,
                 source: r.get(13)?,
+                updated_at: r.get(14)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -1085,6 +1143,7 @@ pub fn parse_skill_md(text: &str, source: &str) -> Result<Skill> {
         body,
         content_hash: String::new(),
         source: source.to_string(),
+        updated_at: 0,
     })
 }
 
@@ -1791,8 +1850,8 @@ impl Store {
         }
         let changed = !mcp.snapshot_hash.is_empty() && mcp.snapshot_hash != probe.snapshot_hash;
         self.conn.execute(
-            "UPDATE mcp_servers SET snapshot_hash=?1, version=?2 WHERE id=?3",
-            params![probe.snapshot_hash, probe.server_version, mcp_id],
+            "UPDATE mcp_servers SET snapshot_hash=?1, version=?2, updated_at=?4 WHERE id=?3",
+            params![probe.snapshot_hash, probe.server_version, mcp_id, now()],
         )?;
         if changed && mcp.status == Status::Active {
             self.set_mcp_status(mcp_id, Status::Trial)?;
@@ -2051,6 +2110,15 @@ impl Store {
                 } else if !requires_met.is_empty() {
                     reasons.push(format!("requires已满足 {}{}", requires_met.join(","), if mcp.status == Status::Trial { "（目录工具表，未探针核实）" } else { "" }));
                 }
+                // Freshness (STALE / NOT CHECKED): unprobed MCPs are
+                // explicitly not_checked; >60d untouched is stale.
+                let freshness = freshness_of(mcp.updated_at, !mcp.snapshot_hash.is_empty()).to_string();
+                if freshness == "stale" {
+                    score -= 5.0;
+                    reasons.push("STALE：MCP 超 60 天未探针/更新 -5，需复探".into());
+                } else if freshness == "not_checked" {
+                    reasons.push("NOT CHECKED：MCP 未探针，工具表未核实".into());
+                }
                 candidates.push(Candidate {
                     mcp_id: mcp.id,
                     mcp_name: mcp.name.clone(),
@@ -2063,6 +2131,7 @@ impl Store {
                     requires_met,
                     requires_missing,
                     reasons,
+                    freshness,
                 });
             }
         }
@@ -2274,6 +2343,41 @@ impl Store {
                 warnings.push(format!("重复手册 {} 本同内容：{}", g.len(), g.join(" / ")));
             }
         }
+        // STALE / NOT CHECKED explicit states + recomputed counts.
+        let mut stale: Vec<String> = Vec::new();
+        let mut not_checked: Vec<String> = Vec::new();
+        for m in mcps.iter().filter(|m| m.status.routable()) {
+            match freshness_of(m.updated_at, !m.snapshot_hash.is_empty()) {
+                "stale" => stale.push(format!("MCP「{}」STALE（{} 天未探针/更新，需复探）",
+                    m.name, (now() - m.updated_at) / 86400)),
+                "not_checked" => not_checked.push(format!("MCP「{}」NOT CHECKED（未探针，{} 状态）",
+                    m.name, m.status.as_str())),
+                _ => {}
+            }
+        }
+        for sk in skills.iter() {
+            if sk.status.routable() && sk.updated_at > 0 && now() - sk.updated_at > STALE_AFTER_SECS {
+                stale.push(format!("手册「{}」STALE（{} 天未更新，需复审）",
+                    sk.name, (now() - sk.updated_at) / 86400));
+            }
+            if matches!(sk.status, Status::PendingReview | Status::Checked | Status::Draft) {
+                not_checked.push(format!("手册「{}」NOT CHECKED（{}，待人工审核）",
+                    sk.name, sk.status.as_str()));
+            }
+        }
+        for x in &stale { warnings.push(x.clone()); }
+        let count_sql = |t: &str| -> i64 {
+            self.conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0)).unwrap_or(-1)
+        };
+        let counts_verified = count_sql("mcp_servers") == mcps.len() as i64
+            && count_sql("skills") == skills.len() as i64
+            && count_sql("bindings") == bindings.len() as i64;
+        if !counts_verified {
+            problems.push("自报计数与 SQL 实算不一致".into());
+        }
+        let check_status = if !problems.is_empty() { "blocked" }
+            else if !not_checked.is_empty() { "not_checked" }
+            else if !stale.is_empty() { "stale" } else { "clear" }.to_string();
         Ok(DoctorReport {
             ok: problems.is_empty(),
             mcps_total: mcps.len(),
@@ -2284,6 +2388,7 @@ impl Store {
             skills_isolated: skills.iter().filter(|s| !s.status.routable()).count(),
             bindings: bindings.len(),
             skills_quarantined: skills.iter().filter(|s| s.status == Status::Quarantined).count(),
+            stale, not_checked, check_status, counts_verified,
             envelope: evidence_envelope("doctor", &format!("{}:{}:{}", mcps.len(), skills.len(), bindings.len()),
                 format!("registry check: {} MCP, {} manuals, {} bindings", mcps.len(), skills.len(), bindings.len()),
                 vec!["doctor checks registry shape, not live MCP health; probe for that".into()]),
@@ -2404,6 +2509,7 @@ impl Store {
                 body: format!("# {name}\n\n## 思路\n先确认目标与边界，再按检查点推进，每一步记录证据。\n\n## 检查点\n1. 入口定位\n2. 关键判断分支\n3. 结论复现\n\n## 失败预案\n同标签换手册，相邻标签探路，全部失败汇总上报。\n"),
                 content_hash: String::new(),
                 source: "builtin".into(),
+                updated_at: 0,
             };
             ids.push(self.add_skill(&skill)?);
         }
@@ -2453,6 +2559,49 @@ pub struct Run {
     pub tier: i64,
     pub status: String, // running | paused | done | aborted | exhausted
     pub tried: Vec<String>, // "mcp_id:skill_id" already attempted
+    /// Stage gate (borrowed: superpowers): spec -> plan -> execute
+    /// -> verify -> done. No skipping; complete requires verify.
+    #[serde(default = "default_stage")]
+    pub stage: String,
+    /// Frozen run scope (borrowed: RedClaw safety spine): deny by
+    /// default, hash-pinned at start. Widening needs human approval.
+    #[serde(default)]
+    pub scope: Option<RunScope>,
+    #[serde(default)]
+    pub scope_hash: String,
+    #[serde(default)]
+    pub scope_version: i64,
+}
+fn default_stage() -> String { "spec".into() }
+pub const RUN_STAGES: &[&str] = &["spec", "plan", "execute", "verify", "done"];
+
+/// Deny-by-default frozen scope for one run. Anything not listed —
+/// combination, MCP, permission ceiling, egress host — is denied
+/// until a human expands the scope through the glove (CLI/workbench
+/// only; agents have no expand tool). Hash binds the exact scope:
+/// signing narrow and running wide is detectable, not just impolite.
+/// NOTE: hash is FNV-1a change detection, not a signature.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RunScope {
+    pub version: i64,
+    pub task_hash: String,
+    pub combos: Vec<String>, // "mcp_id:skill_id"
+    pub mcp_ids: Vec<i64>,
+    pub skill_ids: Vec<i64>,
+    pub max_tier: i64,
+    /// Permission ceiling from scoped MCP tool risks: read/write/destructive.
+    pub permissions: Vec<String>,
+    /// Egress allowlist: hosts of scoped http MCPs. Empty = no egress.
+    pub egress: Vec<String>,
+    pub frozen_at: i64,
+}
+impl RunScope {
+    pub fn hash(&self) -> String {
+        content_hash(&serde_json::to_string(self).unwrap_or_default())
+    }
+    pub fn allows_combo(&self, mcp_id: i64, skill_id: i64) -> bool {
+        self.combos.contains(&format!("{mcp_id}:{skill_id}"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2476,9 +2625,10 @@ impl Store {
     pub fn get_run(&self, id: i64) -> Result<Run> {
         self.conn
             .query_row(
-                "SELECT id,task,mcp_id,skill_id,tier,status,tried FROM runs WHERE id=?1",
+                "SELECT id,task,mcp_id,skill_id,tier,status,tried,stage,scope_json,scope_hash,scope_version FROM runs WHERE id=?1",
                 params![id],
                 |r| {
+                    let scope_json: String = r.get(8)?;
                     Ok(Run {
                         id: r.get(0)?,
                         task: r.get(1)?,
@@ -2487,10 +2637,133 @@ impl Store {
                         tier: r.get(4)?,
                         status: r.get(5)?,
                         tried: split_csv(&r.get::<_, String>(6)?),
+                        stage: r.get(7)?,
+                        scope: serde_json::from_str(&scope_json).ok(),
+                        scope_hash: r.get(9)?,
+                        scope_version: r.get(10)?,
                     })
                 },
             )
             .map_err(|_| Error::Msg(format!("run {id} not found")))
+    }
+
+    /// Build the frozen scope from a route result: every routed
+    /// combination is allowed (reroute walks inside it), nothing
+    /// else is. Permission ceiling + egress derive from scoped MCPs.
+    fn scope_from_route(&self, task: &str, route: &RouteResult, version: i64) -> Result<RunScope> {
+        let mut combos: Vec<String> = route.candidates.iter()
+            .map(|c| format!("{}:{}", c.mcp_id, c.skill_id)).collect();
+        combos.sort(); combos.dedup();
+        let mut mcp_ids: Vec<i64> = route.candidates.iter().map(|c| c.mcp_id).collect();
+        mcp_ids.sort(); mcp_ids.dedup();
+        let mut skill_ids: Vec<i64> = route.candidates.iter().map(|c| c.skill_id).collect();
+        skill_ids.sort(); skill_ids.dedup();
+        let mcps = self.list_mcps()?;
+        let mut permissions: Vec<String> = vec!["read".into()];
+        let mut egress: Vec<String> = Vec::new();
+        for id in &mcp_ids {
+            for t in self.list_tools(*id).unwrap_or_default() {
+                if !permissions.contains(&t.risk) { permissions.push(t.risk.clone()); }
+            }
+            if let Some(m) = mcps.iter().find(|m| m.id == *id) {
+                if m.transport == "http" {
+                    if let Some(host) = m.command.split("://").nth(1)
+                        .map(|h| h.split('/').next().unwrap_or("").to_string())
+                        .filter(|h| !h.is_empty()) {
+                        if !egress.contains(&host) { egress.push(host); }
+                    }
+                }
+            }
+        }
+        permissions.sort(); egress.sort();
+        Ok(RunScope {
+            version, task_hash: content_hash(task), combos, mcp_ids, skill_ids,
+            max_tier: route.candidates.iter().map(|c| c.tier).max().unwrap_or(0),
+            permissions, egress, frozen_at: now(),
+        })
+    }
+
+    /// Verify the frozen scope still hashes to the pinned value.
+    /// Legacy runs (no scope) pass with a note; tampered scope pauses
+    /// the run and errors — fail closed, never run wide silently.
+    pub fn verify_scope(&self, run: &Run) -> Result<()> {
+        match &run.scope {
+            None => Ok(()),
+            Some(scope) => {
+                if scope.hash() == run.scope_hash { Ok(()) } else {
+                    let _ = self.conn.execute(
+                        "UPDATE runs SET status='paused' WHERE id=?1 AND status='running'",
+                        params![run.id]);
+                    self.run_event(run.id, "scope_tamper",
+                        "frozen scope hash mismatch; run paused fail-closed");
+                    msg(format!("run {} scope hash mismatch: frozen scope was altered, run paused", run.id))
+                }
+            }
+        }
+    }
+
+    /// Human-only scope expansion (glove): re-route now, merge any
+    /// new combinations into the scope, re-freeze with version+1,
+    /// then reroute to the best untried combination. Agents have no
+    /// MCP tool for this; widening is a human decision on the glass.
+    pub fn expand_scope(&self, run_id: i64) -> Result<Run> {
+        let run = self.get_run(run_id)?;
+        self.verify_scope(&run)?;
+        let route = self.route(&run.task)?;
+        let fresh = self.scope_from_route(&run.task, &route, run.scope_version + 1)?;
+        let mut merged = run.scope.clone().unwrap_or_default();
+        let before = merged.combos.len();
+        for c in fresh.combos { if !merged.combos.contains(&c) { merged.combos.push(c); } }
+        for m in fresh.mcp_ids { if !merged.mcp_ids.contains(&m) { merged.mcp_ids.push(m); } }
+        for k in fresh.skill_ids { if !merged.skill_ids.contains(&k) { merged.skill_ids.push(k); } }
+        for perm in fresh.permissions { if !merged.permissions.contains(&perm) { merged.permissions.push(perm); } }
+        for e in fresh.egress { if !merged.egress.contains(&e) { merged.egress.push(e); } }
+        merged.combos.sort(); merged.mcp_ids.sort(); merged.skill_ids.sort();
+        merged.permissions.sort(); merged.egress.sort();
+        merged.max_tier = merged.max_tier.max(fresh.max_tier);
+        merged.version = run.scope_version + 1;
+        merged.frozen_at = now();
+        if merged.task_hash.is_empty() { merged.task_hash = content_hash(&run.task); }
+        let hash = merged.hash();
+        self.conn.execute(
+            "UPDATE runs SET scope_json=?1, scope_hash=?2, scope_version=?3, status='running' WHERE id=?4",
+            params![serde_json::to_string(&merged).unwrap_or_default(), hash, merged.version, run_id])?;
+        self.run_event(run_id, "scope_expanded",
+            &format!("human approved widening: combos {} -> {}, scope v{} hash {}",
+                before, merged.combos.len(), merged.version, &hash[..12]));
+        self.reroute(run_id, "scope expanded by human")
+    }
+
+    /// Stage gate advance (borrowed: superpowers two-stage review):
+    /// spec -> plan -> execute -> verify, one step at a time, each
+    /// with a non-empty evidence note (spec-compliance + quality
+    /// review belong in the note). Skipping a gate is refused.
+    pub fn advance_stage(&self, run_id: i64, to: &str, note: &str) -> Result<Run> {
+        let run = self.get_run(run_id)?;
+        self.verify_scope(&run)?;
+        if run.status != "running" {
+            return msg(format!("run {run_id} is {}, stage gates need a running run", run.status));
+        }
+        if note.trim().is_empty() {
+            return msg("stage gate needs an evidence note (what was checked, what passed)");
+        }
+        let g = guardrail_check(note, "checkpoint");
+        if !g.allowed {
+            return msg(format!("guardrail blocked stage note: {}", g.violations.join("; ")));
+        }
+        let cur = RUN_STAGES.iter().position(|x| *x == run.stage).unwrap_or(0);
+        let want = RUN_STAGES.iter().position(|x| *x == to)
+            .ok_or_else(|| Error::Msg(format!("unknown stage {to} (spec|plan|execute|verify)")))?;
+        if to == "done" {
+            return msg("done is reached via complete_run after the verify gate, not advance_stage");
+        }
+        if want != cur + 1 {
+            return msg(format!("stage gate: {} -> {} refused, next gate is {} (no skipping)",
+                run.stage, to, RUN_STAGES.get(cur + 1).unwrap_or(&"done")));
+        }
+        self.conn.execute("UPDATE runs SET stage=?1 WHERE id=?2", params![to, run_id])?;
+        self.run_event(run_id, "stage_gate", &format!("{} -> {}: {}", run.stage, to, note));
+        self.get_run(run_id)
     }
 
     /// Start a run: route the task and pin the top combination.
@@ -2501,12 +2774,18 @@ impl Store {
             .first()
             .ok_or_else(|| Error::Msg("no_match: no routable combination for task".into()))?;
         let status = if route.needs_confirmation { "paused" } else { "running" };
+        let scope = self.scope_from_route(task, &route, 1)?;
+        let scope_hash = scope.hash();
         self.conn.execute(
-            "INSERT INTO runs(task,mcp_id,skill_id,tier,status,tried,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![task, top.mcp_id, top.skill_id, top.tier, status, format!("{}:{}", top.mcp_id, top.skill_id), now()],
+            "INSERT INTO runs(task,mcp_id,skill_id,tier,status,tried,created_at,stage,scope_json,scope_hash,scope_version) VALUES(?1,?2,?3,?4,?5,?6,?7,'spec',?8,?9,1)",
+            params![task, top.mcp_id, top.skill_id, top.tier, status, format!("{}:{}", top.mcp_id, top.skill_id), now(),
+                    serde_json::to_string(&scope).unwrap_or_default(), scope_hash],
         )?;
         let id = self.conn.last_insert_rowid();
         self.run_event(id, "started", &format!("{} + {} (tier {})", top.mcp_name, top.skill_name, top.tier));
+        self.run_event(id, "scope_frozen",
+            &format!("deny-by-default scope v1 hash {}: {} combos, {} MCP, permissions {:?}, egress {:?}",
+                &scope_hash[..12], scope.combos.len(), scope.mcp_ids.len(), scope.permissions, scope.egress));
         if route.needs_confirmation {
             self.run_event(id, "paused", &route.confirmation_reason);
         }
@@ -2523,10 +2802,11 @@ impl Store {
             return msg(format!("guardrail blocked checkpoint: {}", g.violations.join("; ")));
         }
         let run = self.get_run(run_id)?;
+        self.verify_scope(&run)?;
         if run.status != "running" {
             return msg(format!("run {run_id} is {}, not running", run.status));
         }
-        self.run_event(run_id, "checkpoint", &format!("[{risk}] {note}"));
+        self.run_event(run_id, "checkpoint", &format!("[{risk}] [stage {}] {note}", run.stage));
         if risk == "high" || risk == "destructive" {
             self.conn.execute("UPDATE runs SET status='paused' WHERE id=?1", params![run_id])?;
             self.run_event(run_id, "paused", "awaiting human decision on the glass");
@@ -2557,6 +2837,11 @@ impl Store {
                 self.run_event(run_id, "intervention", "human: abort");
                 self.get_run(run_id)
             }
+            // Human glove only: approve widening the frozen scope.
+            "expand-scope" => {
+                self.run_event(run_id, "intervention", "human: expand scope");
+                self.expand_scope(run_id)
+            }
             other => msg(format!("unknown intervention: {other}")),
         }
     }
@@ -2575,16 +2860,34 @@ impl Store {
 
     fn reroute(&self, run_id: i64, why: &str) -> Result<Run> {
         let run = self.get_run(run_id)?;
+        self.verify_scope(&run)?;
         let route = self.route(&run.task)?;
-        let next = route.candidates.iter().find(|c| {
+        let untried: Vec<&Candidate> = route.candidates.iter().filter(|c| {
             !run.tried.contains(&format!("{}:{}", c.mcp_id, c.skill_id))
+        }).collect();
+        // Frozen scope is deny-by-default: reroute only inside it.
+        // A better combination that appeared after freezing (new
+        // registry entry) is a widening request, not a silent switch.
+        let next = untried.iter().copied().find(|c| {
+            run.scope.as_ref().map(|sc| sc.allows_combo(c.mcp_id, c.skill_id)).unwrap_or(true)
         });
+        if next.is_none() {
+            if let Some(outside) = untried.first() {
+                self.conn.execute("UPDATE runs SET status='paused' WHERE id=?1", params![run_id])?;
+                self.run_event(run_id, "scope_widening_needed",
+                    &format!("untried {} + {} is outside frozen scope v{}; paused for human expand-scope approval",
+                        outside.mcp_name, outside.skill_name, run.scope_version));
+                return self.get_run(run_id);
+            }
+        }
         match next {
             Some(c) => {
                 let mut tried = run.tried.clone();
                 tried.push(format!("{}:{}", c.mcp_id, c.skill_id));
+                // New combination re-enters at the plan gate: spec is
+                // kept, execution evidence from the old combo is not.
                 self.conn.execute(
-                    "UPDATE runs SET mcp_id=?1,skill_id=?2,tier=?3,status='running',tried=?4 WHERE id=?5",
+                    "UPDATE runs SET mcp_id=?1,skill_id=?2,tier=?3,status='running',tried=?4,stage='plan' WHERE id=?5",
                     params![c.mcp_id, c.skill_id, c.tier, tried.join(","), run_id],
                 )?;
                 self.run_event(
@@ -2604,8 +2907,14 @@ impl Store {
 
     pub fn complete_run(&self, run_id: i64, detail: &str) -> Result<Run> {
         let run = self.get_run(run_id)?;
+        self.verify_scope(&run)?;
+        if run.stage != "verify" {
+            return msg(format!(
+                "stage gate: run {run_id} is at '{}', complete requires the verify gate first (spec -> plan -> execute -> verify; advance_stage with evidence notes)",
+                run.stage));
+        }
         self.record_outcome(&run.task, run.mcp_id, run.skill_id, run.tier, true, detail)?;
-        self.conn.execute("UPDATE runs SET status='done' WHERE id=?1", params![run_id])?;
+        self.conn.execute("UPDATE runs SET status='done', stage='done' WHERE id=?1", params![run_id])?;
         self.run_event(run_id, "done", detail);
         self.get_run(run_id)
     }
@@ -2620,6 +2929,22 @@ impl Store {
         to_mcp: i64,
         permissions: &[String],
     ) -> Result<ChainHop> {
+        let run = self.get_run(run_id)?;
+        self.verify_scope(&run)?;
+        if let Some(scope) = &run.scope {
+            if !scope.mcp_ids.contains(&to_mcp) {
+                self.run_event(run_id, "scope_blocked",
+                    &format!("chain target mcp {to_mcp} outside frozen scope v{}", scope.version));
+                return msg(format!("chain target mcp {to_mcp} is outside the frozen run scope; human expand-scope required"));
+            }
+            let over: Vec<&String> = permissions.iter()
+                .filter(|perm| !scope.permissions.contains(perm)).collect();
+            if !over.is_empty() {
+                self.run_event(run_id, "scope_blocked",
+                    &format!("chain permissions {over:?} above frozen ceiling {:?}", scope.permissions));
+                return msg(format!("chain permissions {over:?} exceed frozen scope ceiling {:?}", scope.permissions));
+            }
+        }
         let hops = self.list_chain(run_id)?;
         let depth = hops.len() as i64 + 1;
         if depth > MAX_CHAIN_DEPTH {
@@ -2775,6 +3100,355 @@ impl Store {
 }
 
 
+// ------------------------------------------------ registry distribution
+//
+// Borrowed: CLI-Anything CLI-Hub registry + package manager shape.
+// Until now Glovebox only registered entries in place; registry.json
+// makes the library distributable: export -> carry -> one-command
+// install/update/uninstall on another machine. Distribution is not
+// approval: installed MCPs land trial (probe to promote), installed
+// manuals land pending_review/quarantined (human approves), exactly
+// like local ingestion. Agents may list the registry, never install.
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RegistryTool {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RegistryEntry {
+    pub kind: String, // mcp | skill
+    pub name: String,
+    #[serde(default = "default_version")]
+    pub version: String,
+    // mcp fields
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub tools: Vec<RegistryTool>,
+    // skill fields
+    #[serde(default)]
+    pub triggers: Vec<String>,
+    #[serde(default)]
+    pub anti_triggers: Vec<String>,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub acceptance: String,
+    #[serde(default)]
+    pub fallback: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub source: String,
+    /// Content pin: hash of canonical entry content. Verified on
+    /// install when present; mismatch rejects the entry fail-closed.
+    /// FNV-1a change detection, not a signature (stated, not hidden).
+    #[serde(default)]
+    pub content_hash: String,
+}
+fn default_version() -> String { "1".into() }
+impl RegistryEntry {
+    pub fn pin(&self) -> String {
+        content_hash(&format!("{}|{}|{}|{}|{}|{}",
+            self.kind, self.name, self.version, self.transport, self.command, self.body))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RegistryBinding {
+    pub mcp: String,
+    pub skill: String,
+    #[serde(default)]
+    pub priority: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryFile {
+    pub registry_version: i64,
+    pub generated_at: i64,
+    pub entries: Vec<RegistryEntry>,
+    #[serde(default)]
+    pub bindings: Vec<RegistryBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InstallReport {
+    pub installed: Vec<String>,
+    pub updated: Vec<String>,
+    pub skipped: Vec<String>,
+    pub rejected: Vec<String>,
+    pub bindings_applied: usize,
+    #[serde(default)]
+    pub envelope: EvidenceEnvelope,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryListing {
+    pub kind: String,
+    pub name: String,
+    pub version: String,
+    pub status: String,
+    pub freshness: String,
+    pub updated_at: i64,
+}
+
+/// Numeric dot-version compare ("1.2.0" > "1.10" is false, correctly).
+pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let pa: Vec<i64> = a.split('.').map(|x| x.trim().parse().unwrap_or(0)).collect();
+    let pb: Vec<i64> = b.split('.').map(|x| x.trim().parse().unwrap_or(0)).collect();
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (pa.get(i).copied().unwrap_or(0), pb.get(i).copied().unwrap_or(0));
+        if x != y { return x.cmp(&y); }
+    }
+    std::cmp::Ordering::Equal
+}
+
+impl Store {
+    /// Export the distributable library. Rejected/quarantined entries
+    /// are NOT shipped: isolation is a local verdict, and a registry
+    /// must not smuggle unaudited manuals to another machine.
+    pub fn export_registry(&self) -> Result<RegistryFile> {
+        let mut entries = Vec::new();
+        for m in self.list_mcps()?.into_iter()
+            .filter(|m| !matches!(m.status, Status::Rejected | Status::Quarantined | Status::Disabled)) {
+            let mut e = RegistryEntry {
+                kind: "mcp".into(), name: m.name.clone(),
+                version: if m.version.is_empty() { "1".into() } else { m.version.clone() },
+                transport: m.transport.clone(), command: m.command.clone(),
+                tags: m.tags.clone(), source: "registry".into(),
+                tools: self.list_tools(m.id)?.into_iter()
+                    .map(|t| RegistryTool { name: t.name, description: t.description }).collect(),
+                ..Default::default()
+            };
+            e.content_hash = e.pin();
+            entries.push(e);
+        }
+        for sk in self.list_skills()?.into_iter()
+            .filter(|x| !matches!(x.status, Status::Rejected | Status::Quarantined | Status::Disabled)) {
+            let mut e = RegistryEntry {
+                kind: "skill".into(), name: sk.name.clone(), version: sk.version.clone(),
+                triggers: sk.triggers.clone(), anti_triggers: sk.anti_triggers.clone(),
+                requires: sk.requires.clone(), acceptance: sk.acceptance.clone(),
+                fallback: sk.fallback.clone(), body: sk.body.clone(),
+                tags: sk.tags.clone(), source: "registry".into(),
+                ..Default::default()
+            };
+            e.content_hash = e.pin();
+            entries.push(e);
+        }
+        let mcps = self.list_mcps()?; let skills = self.list_skills()?;
+        let bindings = self.list_bindings()?.into_iter().filter_map(|b| {
+            let m = mcps.iter().find(|x| x.id == b.mcp_id)?;
+            let sk = skills.iter().find(|x| x.id == b.skill_id)?;
+            Some(RegistryBinding { mcp: m.name.clone(), skill: sk.name.clone(), priority: b.priority })
+        }).collect();
+        Ok(RegistryFile { registry_version: 1, generated_at: now(), entries, bindings })
+    }
+
+    /// One-command install/update from a registry file. Idempotent:
+    /// same name+version+content skips; downgrade refuses; newer
+    /// version updates in place (bindings/evidence kept) and any
+    /// content change drops trust back to trial/pending_review.
+    pub fn install_registry(&self, file: &RegistryFile) -> Result<InstallReport> {
+        if file.registry_version != 1 {
+            return msg(format!("unsupported registry_version {} (expected 1)", file.registry_version));
+        }
+        let mut rep = InstallReport::default();
+        for e in &file.entries {
+            let label = format!("{}:{}", e.kind, e.name);
+            if e.name.trim().is_empty() || !matches!(e.kind.as_str(), "mcp" | "skill") {
+                rep.rejected.push(format!("{label} invalid kind/name"));
+                continue;
+            }
+            if !e.content_hash.is_empty() && e.content_hash != e.pin() {
+                rep.rejected.push(format!("{label} content pin mismatch (registry tampered or stale)"));
+                self.audit(&e.name, "registry_rejected", "content pin mismatch");
+                continue;
+            }
+            let g = guardrail_check(&format!("{} {}", e.name, e.command), "proposal");
+            if !g.allowed {
+                rep.rejected.push(format!("{label} guardrail: {}", g.violations.join("; ")));
+                continue;
+            }
+            match e.kind.as_str() {
+                "mcp" => self.install_registry_mcp(e, &mut rep)?,
+                _ => self.install_registry_skill(e, &mut rep)?,
+            }
+        }
+        // Bindings by name, only where both sides now exist.
+        for b in &file.bindings {
+            let m = self.list_mcps()?.into_iter().find(|x| x.name == b.mcp);
+            let sk = self.list_skills()?.into_iter().find(|x| x.name == b.skill);
+            if let (Some(m), Some(sk)) = (m, sk) {
+                if m.status != Status::Disabled && sk.status != Status::Disabled {
+                    self.bind(m.id, sk.id, b.priority)?;
+                    rep.bindings_applied += 1;
+                }
+            }
+        }
+        rep.envelope = evidence_envelope("registry_install",
+            &format!("{}:{}", file.generated_at, file.entries.len()),
+            format!("{} installed, {} updated, {} skipped, {} rejected, {} bindings",
+                rep.installed.len(), rep.updated.len(), rep.skipped.len(),
+                rep.rejected.len(), rep.bindings_applied),
+            vec!["installed MCPs are trial until probed; manuals pending_review/quarantined until human approval".into(),
+                 "content pin is FNV-1a change detection, not a signature".into()]);
+        Ok(rep)
+    }
+
+    fn install_registry_mcp(&self, e: &RegistryEntry, rep: &mut InstallReport) -> Result<()> {
+        if e.command.trim().is_empty() {
+            rep.rejected.push(format!("mcp:{} empty command", e.name));
+            return Ok(());
+        }
+        let transport = if e.transport.is_empty() { "stdio" } else { e.transport.as_str() };
+        match self.list_mcps()?.into_iter().find(|m| m.name == e.name) {
+            None => {
+                let id = self.add_mcp(&e.name, transport, &e.command, &e.tags, Status::Trial)?;
+                self.conn.execute("UPDATE mcp_servers SET version=?1 WHERE id=?2",
+                    params![e.version, id])?;
+                for t in &e.tools { self.upsert_tool(id, &t.name, &t.description)?; }
+                self.audit(&e.name, "registry_installed", &format!("v{} trial, probe to promote", e.version));
+                rep.installed.push(format!("mcp:{} v{} (trial)", e.name, e.version));
+            }
+            Some(old) => {
+                let ord = version_cmp(&e.version, &old.version);
+                let same_content = old.command == e.command && old.transport == transport;
+                if ord == std::cmp::Ordering::Less {
+                    rep.skipped.push(format!("mcp:{} downgrade v{} -> v{} refused", e.name, old.version, e.version));
+                } else if ord == std::cmp::Ordering::Equal && same_content && old.status != Status::Disabled {
+                    rep.skipped.push(format!("mcp:{} v{} already installed (idempotent)", e.name, e.version));
+                } else {
+                    self.conn.execute(
+                        "UPDATE mcp_servers SET transport=?1, command=?2, tags=?3, version=?4, updated_at=?5 WHERE id=?6",
+                        params![transport, e.command, join_csv(&e.tags), e.version, now(), old.id])?;
+                    // Refresh tool list to the registry's declaration.
+                    self.conn.execute("DELETE FROM mcp_tools WHERE mcp_id=?1", params![old.id])?;
+                    for t in &e.tools { self.upsert_tool(old.id, &t.name, &t.description)?; }
+                    if !same_content || old.status == Status::Disabled {
+                        // Changed endpoint / revived: re-probe before trust.
+                        self.set_mcp_status(old.id, Status::Trial)?;
+                        self.conn.execute("UPDATE mcp_servers SET snapshot_hash='' WHERE id=?1",
+                            params![old.id])?;
+                    }
+                    self.audit(&e.name, "registry_updated",
+                        &format!("v{} -> v{}{}", old.version, e.version,
+                            if same_content { "" } else { ", endpoint changed -> trial for re-probe" }));
+                    rep.updated.push(format!("mcp:{} v{} -> v{}", e.name, old.version, e.version));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn install_registry_skill(&self, e: &RegistryEntry, rep: &mut InstallReport) -> Result<()> {
+        let scan = scan_skill_text(&e.name, &e.body);
+        match self.list_skills()?.into_iter().find(|x| x.name == e.name) {
+            None => {
+                let status = if scan.verdict == "quarantine" {
+                    Status::Quarantined
+                } else { Status::PendingReview };
+                let id = self.add_skill(&Skill {
+                    id: 0, name: e.name.clone(), version: e.version.clone(), status,
+                    triggers: e.triggers.clone(), anti_triggers: e.anti_triggers.clone(),
+                    tags: e.tags.clone(), priority_tag: false, requires: e.requires.clone(),
+                    acceptance: e.acceptance.clone(), fallback: e.fallback.clone(),
+                    body: e.body.clone(), content_hash: String::new(),
+                    source: "registry".into(), updated_at: 0,
+                })?;
+                self.audit(&e.name, "registry_installed",
+                    &format!("v{} {} (human approval required)", e.version, status.as_str()));
+                let _ = id;
+                rep.installed.push(format!("skill:{} v{} ({})", e.name, e.version, status.as_str()));
+            }
+            Some(old) => {
+                let ord = version_cmp(&e.version, &old.version);
+                let same_content = old.body == e.body;
+                if ord == std::cmp::Ordering::Less {
+                    rep.skipped.push(format!("skill:{} downgrade v{} -> v{} refused", e.name, old.version, e.version));
+                } else if ord == std::cmp::Ordering::Equal && same_content && old.status != Status::Disabled {
+                    rep.skipped.push(format!("skill:{} v{} already installed (idempotent)", e.name, e.version));
+                } else {
+                    let status = if scan.verdict == "quarantine" {
+                        Status::Quarantined
+                    } else if same_content && old.status != Status::Disabled {
+                        old.status // version bump only, trust kept
+                    } else {
+                        Status::PendingReview // changed body: human re-review
+                    };
+                    self.conn.execute(
+                        "UPDATE skills SET version=?1, triggers=?2, anti_triggers=?3, tags=?4, requires=?5, acceptance=?6, fallback=?7, body=?8, content_hash=?9, status=?10, updated_at=?11 WHERE id=?12",
+                        params![e.version, join_csv(&e.triggers), join_csv(&e.anti_triggers),
+                                join_csv(&e.tags), join_csv(&e.requires), e.acceptance,
+                                e.fallback, e.body, content_hash(&e.body), status.as_str(),
+                                now(), old.id])?;
+                    self.audit(&e.name, "registry_updated",
+                        &format!("v{} -> v{} status {}", old.version, e.version, status.as_str()));
+                    rep.updated.push(format!("skill:{} v{} -> v{} ({})",
+                        e.name, old.version, e.version, status.as_str()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Uninstall a registration: disable + drop bindings, keep the
+    /// row and its evidence history (audit trail survives uninstall).
+    /// Reinstalling the same name revives it at trial/pending_review.
+    pub fn uninstall_registry(&self, kind: &str, name: &str) -> Result<String> {
+        match kind {
+            "mcp" => {
+                let m = self.list_mcps()?.into_iter().find(|x| x.name == name)
+                    .ok_or_else(|| Error::Msg(format!("mcp {name} not found")))?;
+                let n = self.conn.execute("DELETE FROM bindings WHERE mcp_id=?1", params![m.id])?;
+                self.set_mcp_status(m.id, Status::Disabled)?;
+                self.audit(name, "registry_uninstalled", &format!("{n} bindings dropped, evidence kept"));
+                Ok(format!("mcp {name} uninstalled (disabled, {n} bindings dropped, evidence kept)"))
+            }
+            "skill" => {
+                let sk = self.list_skills()?.into_iter().find(|x| x.name == name)
+                    .ok_or_else(|| Error::Msg(format!("skill {name} not found")))?;
+                let n = self.conn.execute("DELETE FROM bindings WHERE skill_id=?1", params![sk.id])?;
+                self.set_skill_status(sk.id, Status::Disabled)?;
+                self.audit(name, "registry_uninstalled", &format!("{n} bindings dropped, evidence kept"));
+                Ok(format!("skill {name} uninstalled (disabled, {n} bindings dropped, evidence kept)"))
+            }
+            other => msg(format!("unknown kind {other} (mcp|skill)")),
+        }
+    }
+
+    pub fn list_registry(&self) -> Result<Vec<RegistryListing>> {
+        let mut out = Vec::new();
+        for m in self.list_mcps()? {
+            out.push(RegistryListing {
+                kind: "mcp".into(), name: m.name.clone(),
+                version: if m.version.is_empty() { "1".into() } else { m.version.clone() },
+                status: m.status.as_str().into(),
+                freshness: freshness_of(m.updated_at, !m.snapshot_hash.is_empty()).into(),
+                updated_at: m.updated_at,
+            });
+        }
+        for sk in self.list_skills()? {
+            out.push(RegistryListing {
+                kind: "skill".into(), name: sk.name.clone(), version: sk.version.clone(),
+                status: sk.status.as_str().into(),
+                freshness: freshness_of(sk.updated_at,
+                    !matches!(sk.status, Status::PendingReview | Status::Checked | Status::Draft)).into(),
+                updated_at: sk.updated_at,
+            });
+        }
+        Ok(out)
+    }
+}
+
+
 // ------------------------------------------- fault injection regression
 //
 // Borrowed: AgentCheck-style fault injection. Runs against an
@@ -2890,6 +3564,62 @@ pub fn run_fault_injection() -> Result<FaultReport> {
             r.envelope.evidence_id.starts_with("ev-") && !r.envelope.limitations.is_empty()
                 && d.envelope.kind == "doctor" && t.contains("\"envelope\""),
             format!("route={} doctor={} trajectory_has_envelope={}", r.envelope.evidence_id, d.envelope.evidence_id, t.contains("\"envelope\"")));
+    }
+    // 9. Frozen scope: new registry entry mid-run cannot widen silently.
+    {
+        let store = Store::open_memory()?; store.seed_sample()?;
+        let mut run = store.start_run("逆向授权校验 license")?;
+        let frozen = run.scope.clone().unwrap();
+        let hash_ok = frozen.hash() == run.scope_hash && !frozen.combos.is_empty();
+        // Exhaust in-scope combos, then a new MCP+manual appears.
+        for _ in 0..32 {
+            if run.status == "exhausted" || run.status == "paused" { break; }
+            run = store.fail_and_reroute(run.id, "injected")?;
+        }
+        let exhausted_in_scope = run.status == "exhausted";
+        let new_mcp = store.add_mcp("NewScope MCP", "stdio", "new-mcp --stdio",
+            &["逆向".into()], Status::Active)?;
+        store.upsert_tool(new_mcp, "decompile", "decompile")?;
+        let new_skill = store.add_skill(&Skill {
+            id: 0, name: "新范围手册".into(), version: "1".into(), status: Status::Active,
+            triggers: vec!["逆向".into()], anti_triggers: vec![], tags: vec!["逆向".into()],
+            priority_tag: false, requires: vec![], acceptance: "x".into(), fallback: "y".into(),
+            body: "# 新范围手册\n\n足够长的正文用于路由与范围扩宽故障注入验证。".into(),
+            content_hash: String::new(), source: "manual".into(), updated_at: 0,
+        })?;
+        store.bind(new_mcp, new_skill, true)?;
+        // Chain to the out-of-scope MCP is blocked before expansion.
+        let chain_blocked = store.chain_call(run.id, run.mcp_id, new_mcp, &["read".into()]).is_err();
+        let widened = store.expand_scope(run.id)?;
+        case("frozen_scope_widening_needs_human",
+            hash_ok && exhausted_in_scope && chain_blocked
+                && widened.scope_version == 2
+                && widened.scope.as_ref().map(|sc| sc.allows_combo(new_mcp, new_skill)).unwrap_or(false),
+            format!("hash_ok={hash_ok} exhausted_in_scope={exhausted_in_scope} chain_blocked={chain_blocked} scope_v={}", widened.scope_version));
+    }
+    // 10. Stage gates: no skipping, complete requires verify.
+    {
+        let store = Store::open_memory()?; store.seed_sample()?;
+        let run = store.start_run("逆向授权校验 license")?;
+        let skip_blocked = store.advance_stage(run.id, "execute", "skip plan").is_err();
+        let early_complete = store.complete_run(run.id, "done early").is_err();
+        store.advance_stage(run.id, "plan", "spec reviewed: scope frozen, acceptance named")?;
+        store.advance_stage(run.id, "execute", "plan reviewed: combos ordered, fallback ready")?;
+        store.advance_stage(run.id, "verify", "execute evidence: checkpoint trail complete")?;
+        let done = store.complete_run(run.id, "verified against acceptance")?;
+        case("stage_gates_no_skip_verify_before_done",
+            skip_blocked && early_complete && done.status == "done" && done.stage == "done",
+            format!("skip_blocked={skip_blocked} early_complete_blocked={early_complete} final={}/{}", done.status, done.stage));
+    }
+    // 11. STALE / NOT CHECKED explicit in doctor + route freshness.
+    {
+        let store = Store::open_memory()?; store.seed_reverse_catalog()?;
+        let d = store.doctor()?;
+        let r = store.route("安卓 apk 逆向 jadx")?;
+        case("stale_not_checked_explicit",
+            d.check_status == "not_checked" && !d.not_checked.is_empty() && d.counts_verified
+                && r.candidates.iter().any(|c| c.freshness == "not_checked"),
+            format!("check_status={} not_checked={} counts_verified={}", d.check_status, d.not_checked.len(), d.counts_verified));
     }
     let passed = cases.iter().filter(|c| c.passed).count();
     Ok(FaultReport {
@@ -3009,6 +3739,7 @@ impl Store {
                     body: format!("# {name}\n\n验收：{acceptance}\n\n全文见用户原始 Skill 包，本条为入库蒸馏版（触发/标签/绑定/验收）。\n"),
                     content_hash: String::new(),
                     source: "import".into(),
+                    updated_at: 0,
                 })?
             };
             for (i, &mi) in binds.iter().enumerate() {
@@ -3152,6 +3883,7 @@ impl Store {
                     body: format!("# {name}\n\n验收/隔离原因：{acceptance}\n\n全文见用户原始 Skill 包，本条为安全扫后蒸馏登记版；隔离本未执行其脚本、未入库原文。\n"),
                     content_hash: String::new(),
                     source: "import".into(),
+                    updated_at: 0,
                 })?
             };
             if *status != Status::Rejected {

@@ -240,6 +240,47 @@ fn main() {
             run_mcp_server(&store);
             return;
         }
+        "registry-export" => {
+            // registry-export [file]  (no file: print to stdout)
+            match store.export_registry() {
+                Ok(reg) => {
+                    let text = serde_json::to_string_pretty(&reg).unwrap();
+                    match args.get(1) {
+                        Some(path) => std::fs::write(path, &text)
+                            .map(|_| format!("registry exported: {} entries, {} bindings -> {path}",
+                                reg.entries.len(), reg.bindings.len()))
+                            .map_err(Error::Io),
+                        None => Ok(text),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "registry-install" => {
+            // Human glove only: agents propose, users install.
+            let path = args.get(1).cloned().unwrap_or_default();
+            match std::fs::read_to_string(&path) {
+                Ok(text) => serde_json::from_str::<RegistryFile>(&text)
+                    .map_err(|e| Error::Msg(format!("registry parse: {e}")))
+                    .and_then(|f| store.install_registry(&f))
+                    .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+                Err(e) => Err(Error::Io(e)),
+            }
+        }
+        "registry-uninstall" => {
+            // registry-uninstall <mcp|skill> <name...>
+            let kind = args.get(1).cloned().unwrap_or_default();
+            store.uninstall_registry(&kind, &args[2..].join(" "))
+        }
+        "registry-list" => store.list_registry()
+            .map(|r| serde_json::to_string_pretty(&r).unwrap()),
+        "stage" => {
+            // stage <run-id> <plan|execute|verify> <evidence note...>
+            let id: i64 = args.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+            store.advance_stage(id, args.get(2).map(|x| x.as_str()).unwrap_or(""),
+                &args[3..].join(" "))
+                .map(|r| serde_json::to_string_pretty(&r).unwrap())
+        }
         "rollback-mcp" => {
             let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             store.rollback_mcp(id)
@@ -248,7 +289,7 @@ fn main() {
             let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             store.rollback_skill(id)
         }
-        "help" | "--help" | "-h" => Ok("glovebox commands: seed | seed-reverse | seed-wudi | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | doctor | skill <id> [--budget N] [query] | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | rollback-mcp <id> | rollback-skill <id> | quarantine | review-skill <id> approve|reject | guardrail <text> | fault-test | config [low-confidence-threshold <0..1|off>] | route [--threshold N] <task> | mcp".into()),
+        "help" | "--help" | "-h" => Ok("glovebox commands: seed | seed-reverse | seed-wudi | route <task> | run <task> | checkpoint <run-id> <low|high> <note> | intervene <run-id> <continue|switch|abort|expand-scope> | stage <run-id> <plan|execute|verify> <note> | fail <run-id> <detail> | complete <run-id> <detail> | trajectory <run-id> | doctor | skill <id> [--budget N] [query] | eval-reverse | list | tools <mcp-id> | add-mcp <name> <command...> [--tags a,b] | probe <id> | ingest-skill <file> | approve-skill <id> | proposals | approve-proposal <id> | reject-proposal <id> | rollback-mcp <id> | rollback-skill <id> | quarantine | review-skill <id> approve|reject | guardrail <text> | fault-test | registry-export [file] | registry-install <file> | registry-uninstall <mcp|skill> <name> | registry-list | config [low-confidence-threshold <0..1|off>] | route [--threshold N] <task> | mcp".into()),
         other => Err(Error::Msg(format!("unknown command '{other}' (try: glovebox help)"))),
     };
     match result {
@@ -305,6 +346,10 @@ fn tool_defs() -> Value {
         {"name":"guardrail_check","description":"Deterministic guardrail check (no LLM) over task/checkpoint text: injection, exfiltration, secret material, destructive instructions.",
          "inputSchema":{"type":"object","properties":{"text":{"type":"string"},"context":{"type":"string","enum":["task","checkpoint","proposal","evidence"]}},"required":["text"]}},
         {"name":"fault_injection","description":"Fault-injection regression on an in-memory seeded registry (never the live DB): MCP disable, quarantine, no_match, low confidence, guardrail, chain widening, exhaustion.",
+         "inputSchema":{"type":"object","properties":{}}},
+        {"name":"advance_stage","description":"Advance a run one stage gate (spec -> plan -> execute -> verify) with an evidence note. Skipping is refused; complete_run requires the verify gate. Scope widening is human-only and has no agent tool.",
+         "inputSchema":{"type":"object","properties":{"run_id":{"type":"integer"},"stage":{"type":"string","enum":["plan","execute","verify"]},"note":{"type":"string"}},"required":["run_id","stage","note"]}},
+        {"name":"list_registry","description":"List installed registry entries (kind/name/version/status/freshness). Read-only: installing/uninstalling registry entries is human-only in the workbench.",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"list_library","description":"List MCP servers, skills, bindings and pending proposals.",
          "inputSchema":{"type":"object","properties":{}}}
@@ -377,6 +422,11 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> std::result::Result<Val
         "fault_injection" => run_fault_injection()
             .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
         "doctor" => store.doctor()
+            .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
+        "advance_stage" => store.advance_stage(
+            args["run_id"].as_i64().unwrap_or(0), &s("stage"), &s("note"))
+            .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
+        "list_registry" => store.list_registry()
             .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
         "list_library" => Ok(json!({
             "mcps": store.list_mcps().map_err(|e| e.to_string())?,
