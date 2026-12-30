@@ -421,6 +421,17 @@ pub struct RouteResult {
     pub task: String,
     pub matched_tags: Vec<String>,
     pub candidates: Vec<Candidate>,
+    /// Full ranked count before the return limit. Returning every
+    /// combination once cost ~553KB / 657 candidates on the seeded
+    /// registry (2026-12-29 real test) -- the opposite of the
+    /// few-Token core. Default return is top
+    /// DEFAULT_ROUTE_LIMIT; callers may explicitly ask for more.
+    #[serde(default)]
+    pub total_candidates: usize,
+    #[serde(default)]
+    pub candidates_truncated: bool,
+    #[serde(default)]
+    pub total_dropped: usize,
     /// Why combinations were NOT chosen (anti-trigger, no tag match,
     /// non-routable): the glass shows the dropped side too.
     #[serde(default)]
@@ -802,6 +813,13 @@ pub fn finding_fingerprint(text: &str) -> String {
 // ---------------------------------------------------------------- store
 
 pub const DEFAULT_SKILL_BUDGET: usize = 2000;
+/// Candidates returned by default: enough for the glass to show
+/// alternatives and for reroute to walk, small enough not to burn
+/// the host agent's context. Explicit limits clamp to 1..=200.
+pub const DEFAULT_ROUTE_LIMIT: usize = 12;
+pub const MAX_ROUTE_LIMIT: usize = 200;
+/// Dropped explanations returned by default (total in total_dropped).
+pub const DEFAULT_DROPPED_LIMIT: usize = 12;
 
 pub struct Store {
     conn: Connection,
@@ -2314,9 +2332,13 @@ impl Store {
     /// priority tags, cost and queue. Reasons are returned so the
     /// workbench can show *why* this order, and the user can override.
     pub fn route(&self, task: &str) -> Result<RouteResult> {
-        self.route_with_threshold(task, None)
+        self.route_with_options(task, None, None)
     }
     pub fn route_with_threshold(&self, task: &str, threshold: Option<f64>) -> Result<RouteResult> {
+        self.route_with_options(task, threshold, None)
+    }
+    pub fn route_with_options(&self, task: &str, threshold: Option<f64>, limit: Option<usize>) -> Result<RouteResult> {
+        let limit = limit.unwrap_or(DEFAULT_ROUTE_LIMIT).clamp(1, MAX_ROUTE_LIMIT);
         if task.trim().is_empty() { return msg("empty task: describe what to do"); }
         let guardrail = guardrail_check(task, "task");
         if !guardrail.allowed {
@@ -2641,14 +2663,34 @@ impl Store {
                 total_tokens: l.total_tokens, saved_tokens: l.saved_tokens,
                 saved_pct: l.saved_pct, load_table: l.load_table,
             });
+        // Return-limit (few-Token core): rank everything, return
+        // only the head. Totals stay explicit so truncation is
+        // never mistaken for "only these exist". A run's frozen
+        // scope is built from the returned head; human scope
+        // expansion re-routes with a wider limit (expand_scope).
+        let total_candidates = candidates.len();
+        let candidates_truncated = total_candidates > limit;
+        let mut candidates = candidates;
+        candidates.truncate(limit);
+        let total_dropped = dropped.len();
+        let mut dropped = dropped;
+        dropped.truncate(DEFAULT_DROPPED_LIMIT);
+        if candidates_truncated {
+            limitations.push(format!(
+                "candidates truncated: returned top {} of {} (ask with a larger limit to see more)",
+                candidates.len(), total_candidates));
+        }
         let envelope = evidence_envelope("route", task,
-            format!("{} candidates, matched_tags={:?}, match_status={}, intent={}({:.2})",
-                candidates.len(), matched_tags, match_status, intent.category, intent.confidence),
+            format!("returned {} of {} candidates, matched_tags={:?}, match_status={}, intent={}({:.2})",
+                candidates.len(), total_candidates, matched_tags, match_status, intent.category, intent.confidence),
             limitations);
         Ok(RouteResult {
             task: task.to_string(),
             matched_tags,
             candidates,
+            total_candidates,
+            candidates_truncated,
+            total_dropped,
             dropped,
             top_manual_budget_tokens,
             needs_confirmation,
@@ -3185,7 +3227,9 @@ impl Store {
     pub fn expand_scope(&self, run_id: i64) -> Result<Run> {
         let run = self.get_run(run_id)?;
         self.verify_scope(&run)?;
-        let route = self.route(&run.task)?;
+        // Human widening must actually widen past the default
+        // return head the frozen scope was built from.
+        let route = self.route_with_options(&run.task, None, Some(60))?;
         let fresh = self.scope_from_route(&run.task, &route, run.scope_version + 1)?;
         let mut merged = run.scope.clone().unwrap_or_default();
         let before = merged.combos.len();

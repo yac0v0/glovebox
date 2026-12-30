@@ -246,15 +246,21 @@ fn main() {
                 .map(|r| serde_json::to_string_pretty(&r).unwrap())
         }
         "route" => {
-            // route [--threshold <0..1>] <task...>
-            let mut threshold: Option<f64> = None; let mut parts: Vec<String> = Vec::new();
+            // route [--threshold <0..1>] [--limit N] <task...>
+            // Default returns top DEFAULT_ROUTE_LIMIT candidates
+            // (total_candidates says how many ranked in full).
+            let mut threshold: Option<f64> = None;
+            let mut limit: Option<usize> = None;
+            let mut parts: Vec<String> = Vec::new();
             let mut i = 1;
             while i < args.len() {
                 if args[i] == "--threshold" && i + 1 < args.len() {
                     threshold = args[i + 1].parse().ok(); i += 2;
+                } else if args[i] == "--limit" && i + 1 < args.len() {
+                    limit = args[i + 1].parse().ok(); i += 2;
                 } else { parts.push(args[i].clone()); i += 1; }
             }
-            store.route_with_threshold(&parts.join(" "), threshold)
+            store.route_with_options(&parts.join(" "), threshold, limit)
                 .map(|r| serde_json::to_string_pretty(&r).unwrap())
         }
         "config" => {
@@ -437,8 +443,8 @@ fn main() {
 
 fn tool_defs() -> Value {
     json!([
-        {"name":"route_task","description":"Route a task to ranked (MCP, skill) combinations: bound skills first, same-tag, adjacent-tag exploration. Returns candidates with scores, reasons, explicit no_match flag, guardrail verdict and evidence envelope (coverage/limitations). Generic tier-4 fallback is never a match.",
-         "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"confidence_threshold":{"type":"number","description":"low-confidence stop-and-ask threshold 0..1, 0=off; omit to use persisted config"}},"required":["task"]}},
+        {"name":"route_task","description":"Route a task to ranked (MCP, skill) combinations: bound skills first, same-tag, adjacent-tag exploration. Returns top candidates (default 12, total_candidates/candidates_truncated say the full count) with scores, reasons, explicit no_match flag, guardrail verdict and evidence envelope (coverage/limitations). Generic tier-4 fallback is never a match.",
+         "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"confidence_threshold":{"type":"number","description":"low-confidence stop-and-ask threshold 0..1, 0=off; omit to use persisted config"},"limit":{"type":"integer","description":"candidates to return, default 12, clamped 1..200; only raise when you truly need more alternatives"}},"required":["task"]}},
         {"name":"report_outcome","description":"Report a finished run as evidence; updates the (MCP, skill) combination success rate.",
          "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"mcp_id":{"type":"integer"},"skill_id":{"type":"integer"},"tier":{"type":"integer"},"success":{"type":"boolean"},"detail":{"type":"string"},"proof_level":{"type":"integer","description":"0 assertion,1 checked,2 executed,3 proven; below 2 does not move combo stats"}},"required":["task","mcp_id","skill_id","success"]}},
         {"name":"start_run","description":"Start a run: pins the top routed (MCP, skill) combination and returns run_id for checkpoints/outcomes.",
@@ -486,7 +492,8 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> std::result::Result<Val
     let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
     match name {
         "route_task" => store
-            .route_with_threshold(&s("task"), args["confidence_threshold"].as_f64())
+            .route_with_options(&s("task"), args["confidence_threshold"].as_f64(),
+                args["limit"].as_u64().map(|n| n as usize))
             .map(|r| serde_json::to_value(r).unwrap())
             .map_err(|e| e.to_string()),
         "report_outcome" => store

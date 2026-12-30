@@ -319,6 +319,31 @@ fn reverse_catalog_seeds_and_routes_with_confidence() {
 }
 
 #[test]
+fn route_returns_top_head_with_explicit_total() {
+    // 2026-12-29 real test: full return was 657 candidates /
+    // ~553KB on the seeded registry, burning host context.
+    let store = Store::open_memory().unwrap();
+    store.seed_reverse_catalog().unwrap();
+    store.seed_wudi_catalog().unwrap();
+    let r = store.route("安卓 apk 逆向 jadx 看授权逻辑").unwrap();
+    assert_eq!(r.candidates.len(), DEFAULT_ROUTE_LIMIT);
+    assert!(r.total_candidates > r.candidates.len(), "total {}", r.total_candidates);
+    assert!(r.candidates_truncated);
+    assert!(r.dropped.len() <= DEFAULT_DROPPED_LIMIT);
+    assert!(r.total_dropped >= r.dropped.len());
+    // Explicit smaller / larger limits are honoured and clamped.
+    let r3 = store.route_with_options("安卓 apk 逆向 jadx 看授权逻辑", None, Some(3)).unwrap();
+    assert_eq!(r3.candidates.len(), 3);
+    assert_eq!(r3.total_candidates, r.total_candidates);
+    assert_eq!(r3.candidates[0].skill_id, r.candidates[0].skill_id);
+    let r_big = store.route_with_options("安卓 apk 逆向 jadx 看授权逻辑", None, Some(10_000)).unwrap();
+    assert_eq!(r_big.candidates.len(), MAX_ROUTE_LIMIT.min(r.total_candidates));
+    // Serialized default route stays small enough for an agent.
+    let bytes = serde_json::to_string(&r).unwrap().len();
+    assert!(bytes < 64_000, "default route JSON {bytes} bytes");
+}
+
+#[test]
 fn probe_http_mcp_sse_and_session() {
     // Real TCP HTTP MCP endpoint answering SSE with a session id.
     use std::io::{Read, Write};
