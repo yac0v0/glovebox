@@ -369,6 +369,158 @@ pub fn scan_skill_text(name: &str, body: &str) -> ScanReport {
     }
 }
 
+/// Command safety gate (2026-12-30, learned from MCP Inspector
+/// 2.21.0's version-pinning discipline): SECURITY.md says secrets
+/// stay references, yet the registry accepted
+/// `npx --yes some-mcp@latest --api-key <plaintext>` verbatim and
+/// exported the key. Hard issues (plaintext secret, floating
+/// `@latest`/branch fetch-exec) refuse registration/install;
+/// soft issues (bare unpinned fetch-exec package) register but are
+/// doctor-listed until pinned. Pattern-based: obfuscation evades it.
+const SECRET_FLAGS: &[&str] = &[
+    "--api-key", "--apikey", "--api_key", "--secret", "--secret-key",
+    "--token", "--access-token", "--auth-token", "--password",
+    "--passwd", "--private-key", "--credential", "--credentials",
+];
+fn secret_value_is_reference(v: &str) -> bool {
+    let v = v.trim_matches(|c| c == '"' || c == '\'');
+    v.is_empty() || v.starts_with('$') || v.starts_with('<')
+        || v.to_lowercase().contains("your-") || v.eq_ignore_ascii_case("redacted")
+        || v.starts_with("${") || v.starts_with("env:")
+}
+pub fn command_safety_issues(command: &str) -> (Vec<String>, Vec<String>) {
+    let mut hard = Vec::new(); let mut soft = Vec::new();
+    let toks: Vec<&str> = command.split_whitespace().collect();
+    for (i, t) in toks.iter().enumerate() {
+        let tl = t.to_lowercase();
+        // --api-key VALUE / --api-key=VALUE with a plaintext value.
+        for f in SECRET_FLAGS {
+            if tl == *f {
+                if let Some(v) = toks.get(i + 1) {
+                    if !secret_value_is_reference(v) {
+                        hard.push(format!("plaintext secret in {f} argument; pass it via the server's own env/secret store, registry stores references only"));
+                    }
+                }
+            } else if let Some(v) = tl.strip_prefix(&format!("{f}=")) {
+                if !secret_value_is_reference(v) {
+                    hard.push(format!("plaintext secret in {f}= argument; pass it via the server's own env/secret store, registry stores references only"));
+                }
+            }
+        }
+        // KEY=value env assignment with a secret-looking name.
+        if let Some((k, v)) = t.split_once('=') {
+            let ku = k.to_uppercase();
+            if (ku.contains("API_KEY") || ku.contains("SECRET") || ku.contains("TOKEN")
+                || ku.contains("PASSWORD") || ku.ends_with("_KEY"))
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !secret_value_is_reference(v) && v.len() >= 8 {
+                hard.push(format!("plaintext secret in {k}= assignment; use an env reference"));
+            }
+        }
+        // URL userinfo password or secret query param.
+        if tl.contains("://") {
+            if let Some(auth) = tl.split("://").nth(1).and_then(|r| r.split('/').next()) {
+                if auth.contains(':') && auth.contains('@') {
+                    hard.push("plaintext password in URL userinfo".into());
+                }
+            }
+            for q in ["api_key=", "apikey=", "access_token=", "token=", "secret="] {
+                if let Some(pos) = tl.find(q) {
+                    let v = &tl[pos + q.len()..];
+                    let v = v.split('&').next().unwrap_or("");
+                    if !secret_value_is_reference(v) && v.len() >= 8 {
+                        hard.push(format!("plaintext secret in URL query {q}"));
+                    }
+                }
+            }
+        }
+        // Floating fetch-exec pins.
+        if tl.ends_with("@latest") || tl.contains("@latest") && tl.contains("://") == false && tl.rsplit('@').next() == Some("latest") {
+            hard.push(format!("floating @latest pin in '{t}'; pin an exact version"));
+        }
+        if tl.contains("git+") && (tl.ends_with("@main") || tl.ends_with("@master") || tl.ends_with("@HEAD")) {
+            hard.push(format!("floating git branch in '{t}'; pin a tag or commit SHA"));
+        }
+    }
+    // Bare unpinned fetch-exec package (soft): npx/uvx/bunx/pipx
+    // followed by a package token with no @version / ==version.
+    for (i, t) in toks.iter().enumerate() {
+        let base = t.rsplit('/').next().unwrap_or(t).to_lowercase();
+        if ["npx", "uvx", "bunx", "pipx"].contains(&base.as_str()) {
+            let mut j = i + 1;
+            let mut from_handled = false;
+            while j < toks.len() && toks[j].starts_with('-') {
+                // --from <pkg> / --package <pkg> carry the package;
+                // the next token is the entrypoint, not a package.
+                if (toks[j] == "--from" || toks[j] == "--package") && j + 1 < toks.len() {
+                    check_unpinned(toks[j + 1], &mut soft);
+                    from_handled = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !from_handled && j < toks.len() && !toks[j].starts_with('-') {
+                // pipx run <pkg>
+                let pkg = if base == "pipx" && toks[j] == "run" && j + 1 < toks.len() {
+                    toks[j + 1]
+                } else { toks[j] };
+                check_unpinned(pkg, &mut soft);
+            }
+        }
+    }
+    hard.sort(); hard.dedup(); soft.sort(); soft.dedup();
+    (hard, soft)
+}
+fn check_unpinned(pkg: &str, soft: &mut Vec<String>) {
+    let p = pkg.trim_matches(|c| c == '"' || c == '\'');
+    if p.contains("://") || p.starts_with('.') || p.starts_with('/') { 
+        if p.contains("git+") && !p.rsplit('@').next().map(|r| r.len() >= 7 && r.chars().all(|c| c.is_ascii_hexdigit())).unwrap_or(false)
+            && !p.contains('@') {
+            soft.push(format!("unpinned git fetch-exec '{p}'; pin a tag or commit SHA"));
+        }
+        return;
+    }
+    let pinned = p.contains("==") || p.contains(">=") || p.contains("~=")
+        || p.rsplit('@').next().map(|r| r != p && r.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)).unwrap_or(false);
+    if !pinned {
+        soft.push(format!("unpinned fetch-exec package '{p}'; pin an exact version (pkg@x.y.z / pkg==x.y.z)"));
+    }
+}
+/// Redact secret argument values for export (legacy DBs registered
+/// before the gate): the registry file must never carry plaintext.
+pub fn redact_command_secrets(command: &str) -> String {
+    let toks: Vec<&str> = command.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let t = toks[i]; let tl = t.to_lowercase();
+        if SECRET_FLAGS.contains(&tl.as_str()) && i + 1 < toks.len()
+            && !secret_value_is_reference(toks[i + 1]) {
+            out.push(t.to_string()); out.push("<redacted>".into()); i += 2; continue;
+        }
+        let mut replaced = None;
+        for f in SECRET_FLAGS {
+            if let Some(v) = tl.strip_prefix(&format!("{f}=")) {
+                if !secret_value_is_reference(v) {
+                    replaced = Some(format!("{f}=<redacted>"));
+                }
+            }
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            let ku = k.to_uppercase();
+            if (ku.contains("API_KEY") || ku.contains("SECRET") || ku.contains("TOKEN")
+                || ku.contains("PASSWORD") || ku.ends_with("_KEY"))
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !secret_value_is_reference(v) && v.len() >= 8 {
+                replaced = Some(format!("{k}=<redacted>"));
+            }
+        }
+        out.push(replaced.unwrap_or_else(|| t.to_string()));
+        i += 1;
+    }
+    out.join(" ")
+}
+
 /// One routed (MCP, skill) combination. Routing chooses combinations,
 /// not single servers or single manuals: the same skill may be the
 /// priority manual inside several MCP servers at once (diversity),
@@ -1065,6 +1217,13 @@ impl Store {
         tags: &[String],
         status: Status,
     ) -> Result<i64> {
+        let (hard, soft) = command_safety_issues(command);
+        if !hard.is_empty() {
+            return msg(format!("command safety gate refused '{name}': {}", hard.join("; ")));
+        }
+        for s in &soft {
+            self.audit(name, "command_unpinned_warning", s);
+        }
         self.conn.execute(
             "INSERT INTO mcp_servers(name,transport,command,status,tags,updated_at) VALUES(?1,?2,?3,?4,?5,?6)",
             params![name, transport, command, status.as_str(), join_csv(tags), now()],
@@ -2796,6 +2955,15 @@ impl Store {
                 warnings.push(format!("MCP「{}」已转正但无工具清单", m.name));
             }
         }
+        for m in &mcps {
+            let (hard, soft) = command_safety_issues(&m.command);
+            for h in hard {
+                problems.push(format!("MCP「{}」命令安全门：{}", m.name, h));
+            }
+            for s in soft {
+                warnings.push(format!("MCP「{}」未钉版：{}", m.name, s));
+            }
+        }
         // requires vs probed tools: bound combo whose MCP tool list
         // cannot provide the manual's capabilities is a warning
         // (unknown tool list = not probed, stated as such).
@@ -3762,7 +3930,7 @@ impl Store {
             let mut e = RegistryEntry {
                 kind: "mcp".into(), name: m.name.clone(),
                 version: if m.version.is_empty() { "1".into() } else { m.version.clone() },
-                transport: m.transport.clone(), command: m.command.clone(),
+                transport: m.transport.clone(), command: redact_command_secrets(&m.command),
                 tags: m.tags.clone(), source: "registry".into(),
                 tools: self.list_tools(m.id)?.into_iter()
                     .map(|t| RegistryTool { name: t.name, description: t.description }).collect(),
@@ -3812,6 +3980,14 @@ impl Store {
                 rep.rejected.push(format!("{label} content pin mismatch (registry tampered or stale)"));
                 self.audit(&e.name, "registry_rejected", "content pin mismatch");
                 continue;
+            }
+            if e.kind == "mcp" {
+                let (hard, _) = command_safety_issues(&e.command);
+                if !hard.is_empty() {
+                    rep.rejected.push(format!("{label} command safety gate: {}", hard.join("; ")));
+                    self.audit(&e.name, "registry_rejected", "command safety gate");
+                    continue;
+                }
             }
             let g = guardrail_check(&format!("{} {}", e.name, e.command), "proposal");
             if !g.allowed {
@@ -4624,7 +4800,7 @@ impl Store {
             // installed, plus JDK 21. Assistant mode (Ghidra GUI open,
             // http://localhost:8080/mcp/message) remains upstream's
             // interactive alternative; see docs/probe-evidence-2026-12-28.md.
-            ("ReVa Ghidra MCP", "stdio", "uvx --from reverse-engineering-assistant mcp-reva", &["逆向", "反编译"], &[("get-decompilation", "decompile function with context fragments"), ("get-strings", "list strings in program"), ("import-file", "import binary into Ghidra project (write)"), ("rename-variables", "rename variables (write)")]),
+            ("ReVa Ghidra MCP", "stdio", "uvx --from reverse-engineering-assistant==7.3.2 mcp-reva", &["逆向", "反编译"], &[("get-decompilation", "decompile function with context fragments"), ("get-strings", "list strings in program"), ("import-file", "import binary into Ghidra project (write)"), ("rename-variables", "rename variables (write)")]),
             ("ida-pro-mcp (mrexodia)", "http", "http://127.0.0.1:13337/mcp", &["逆向", "反编译", "调试"], &[("decompile", "decompile function"), ("disassemble", "disassemble"), ("xrefs", "cross references"), ("patch", "patch bytes (write)"), ("py_eval", "evaluate python in IDA (write)")]),
             ("IDA MCP (Hex-Rays official)", "http", "https://github.com/HexRaysSA/ida-mcp", &["逆向", "反编译"], &[("decompile", "decompile function")]),
             ("jadx-ai-mcp", "stdio", "uvx --from git+https://github.com/zinja-coder/jadx-mcp-server jadx_mcp_server", &["安卓", "逆向", "反编译"], &[("decompile_class", "decompile apk class to java"), ("rename", "rename symbol (write)"), ("xrefs", "cross references")]),

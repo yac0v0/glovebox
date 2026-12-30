@@ -888,3 +888,32 @@ fn round9_wal_backup_restore_replay_chain_validation() {
         .map(|p| std::path::Path::new(p).exists()).unwrap_or(false));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn command_safety_gate_pins_and_secrets() {
+    let store = Store::open_memory().unwrap();
+    // The exact reported hole: floating pin + plaintext key.
+    assert!(store.add_mcp("bad", "stdio",
+        "npx --yes some-mcp@latest --api-key sk-plaintext123456",
+        &[], Status::Trial).is_err());
+    // Plaintext secret alone refuses; env reference passes.
+    assert!(store.add_mcp("bad2", "stdio",
+        "some-mcp --api-key=sk-plaintext123456", &[], Status::Trial).is_err());
+    assert!(store.add_mcp("bad3", "stdio",
+        "API_KEY=sk-plaintext123456 some-mcp", &[], Status::Trial).is_err());
+    assert!(store.add_mcp("ok", "stdio",
+        "npx --yes some-mcp@1.2.3 --api-key $SOME_KEY", &[], Status::Trial).is_ok());
+    // Bare unpinned registers (seed catalog compat) but doctor lists it.
+    assert!(store.add_mcp("bare", "stdio",
+        "npx --yes other-mcp", &[], Status::Trial).is_ok());
+    let doc = store.doctor().unwrap();
+    assert!(doc.warnings.iter().any(|w| w.contains("bare") && w.contains("未钉版")),
+        "warnings: {:?}", doc.warnings);
+    // Export never carries plaintext (legacy redaction).
+    assert_eq!(redact_command_secrets("x --api-key sk-plaintext123456 --flag"),
+        "x --api-key <redacted> --flag");
+    let (hard, soft) = command_safety_issues("uvx --from pkg==7.3.2 tool");
+    assert!(hard.is_empty() && soft.is_empty(), "{hard:?} {soft:?}");
+    let (hard, _) = command_safety_issues("uvx --from git+https://github.com/a/b@main tool");
+    assert!(!hard.is_empty());
+}

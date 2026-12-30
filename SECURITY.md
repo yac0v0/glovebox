@@ -33,3 +33,14 @@ posture rests on a few hard rules:
 Please open a GitHub issue for security problems that are safe to
 discuss publicly. For anything sensitive, contact the maintainer
 through GitHub first and avoid posting exploit details in public.
+
+## Command safety gate (2026-12-30)
+
+Registration, proposal approval and registry install refuse
+commands carrying plaintext secrets (`--api-key <value>`,
+`KEY=value`, URL userinfo/query) or floating fetch-exec pins
+(`pkg@latest`, `git+...@main`). Bare unpinned fetch-exec packages
+(`npx pkg`) still register for catalog compatibility but are
+doctor-listed as unpinned until pinned. Registry export redacts
+secret argument values from legacy entries. The check is
+pattern-based; obfuscated secrets evade it.
