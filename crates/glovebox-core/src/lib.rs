@@ -163,9 +163,91 @@ pub struct Skill {
     /// sample manuals carry explicit builtin provenance).
     #[serde(default)]
     pub provenance: String,
+    /// Invocation mode (learned 2026-12-31 from mattpocock/skills
+    /// user-invoked vs model-invoked split): "user" manuals (grill,
+    /// setup, triage style) must never auto-route; only explicit
+    /// load by name. "model" = auto-route only. "both" = default.
+    #[serde(default = "default_invocation")]
+    pub invocation: String,
     #[serde(default)]
     pub updated_at: i64,
 }
+pub fn default_invocation() -> String { "both".into() }
+pub fn normalize_invocation(v: &str) -> String {
+    match v.trim().to_lowercase().as_str() {
+        "user" | "user-invoked" | "manual" => "user".into(),
+        "model" | "model-invoked" | "auto" => "model".into(),
+        _ => "both".into(),
+    }
+}
+
+/// Deterministic skill-quality lint (learned 2026-12-31 from
+/// pbakaus/impeccable: named moves + deterministic detector rules
+/// ranked P0-P3, no model needed). Pattern/shape rules only.
+pub fn lint_skill_quality(s: &Skill) -> Vec<String> {
+    let mut out = Vec::new();
+    if s.name.trim().is_empty() { out.push("P0 missing name".into()); }
+    if s.triggers.is_empty() { out.push("P0 missing triggers: manual can never be awakened".into()); }
+    if s.acceptance.trim().is_empty() { out.push("P1 missing acceptance criteria".into()); }
+    if s.provenance.trim().is_empty() { out.push("P1 missing provenance".into()); }
+    if s.fallback.trim().is_empty() { out.push("P2 missing fallback path".into()); }
+    let chars = s.body.chars().count();
+    if chars < 200 { out.push(format!("P2 body too thin ({chars} chars)")); }
+    if chars > 20000 { out.push(format!("P2 body too long ({chars} chars): split sections / token budget")); }
+    if !s.body.lines().any(|l| l.trim_start().starts_with('#')) {
+        out.push("P3 no headings: section loading cannot slice it".into());
+    }
+    if s.anti_triggers.is_empty() { out.push("P3 no anti_triggers: mis-route risk".into()); }
+    for vague in ["适当", "尽量", "as appropriate", "as needed", "etc."] {
+        if s.body.to_lowercase().contains(vague) {
+            out.push(format!("P3 vague wording '{vague}': name the exact move"));
+        }
+    }
+    out.sort(); out.dedup(); out
+}
+
+/// Plugin bundle manifest validation (learned 2026-12-31 from
+/// cursor/plugins: one manifest + component discovery for
+/// rules/skills/agents/commands/hooks/MCP servers, marketplace
+/// multi-plugin repos). Read-only validation; install still goes
+/// through registry gates (command safety, pin, human approval).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginManifestReport {
+    pub valid: bool,
+    pub name: String,
+    pub version: String,
+    pub components: std::collections::BTreeMap<String, usize>,
+    pub problems: Vec<String>,
+    pub warnings: Vec<String>,
+}
+pub fn validate_plugin_manifest(manifest: &serde_json::Value,
+    components: std::collections::BTreeMap<String, usize>) -> PluginManifestReport {
+    let mut problems = Vec::new();
+    let mut warnings = Vec::new();
+    let name = manifest.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let kebab = !name.is_empty()
+        && name.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+        && name.chars().last().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.');
+    if !kebab { problems.push(format!("name '{name}' must be lowercase kebab-case")); }
+    let version = manifest.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if version.is_empty() { warnings.push("no version: unpinned bundle".into()); }
+    else if version.split('.').count() < 2 { warnings.push(format!("version '{version}' not semver-like")); }
+    if manifest.get("description").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+        warnings.push("no description".into());
+    }
+    let total: usize = components.values().sum();
+    if total == 0 { problems.push("no components discovered (skills/rules/agents/commands/hooks/mcp)".into()); }
+    // Inline MCP server commands get the same safety gate as registry.
+    if let Some(servers) = manifest.get("mcpServers") {
+        let text = servers.to_string();
+        let (hard, soft) = command_safety_issues(&text);
+        for h in hard { problems.push(format!("mcpServers: {h}")); }
+        for w in soft { warnings.push(format!("mcpServers: {w}")); }
+    }
+    PluginManifestReport { valid: problems.is_empty(), name, version, components, problems, warnings }
+}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Binding {
@@ -561,6 +643,52 @@ pub struct Candidate {
     pub provenance_status: String,
 }
 
+
+/// MCP-over-MCP gateway hit (agentkit-mcp style meta-tools): compact
+/// on purpose -- upstream schemas are never dumped in full.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayToolHit {
+    pub mcp_id: i64,
+    pub mcp_name: String,
+    pub tool: String,
+    pub risk: String,
+    pub description: String,
+    pub policy: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewaySearch {
+    pub query: String,
+    pub total: usize,
+    pub returned: usize,
+    pub results: Vec<GatewayToolHit>,
+    pub note: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayInspect {
+    pub mcp_id: i64,
+    pub mcp_name: String,
+    pub mcp_status: String,
+    pub transport: String,
+    pub tool: String,
+    pub found: bool,
+    pub risk: String,
+    pub description: String,
+    pub policy_decision: String,
+    pub policy_reason: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayCallResult {
+    pub mcp_id: i64,
+    pub mcp_name: String,
+    pub tool: String,
+    pub risk: String,
+    pub allowed: bool,
+    pub executed: bool,
+    pub policy_decision: String,
+    pub detail: String,
+    pub upstream: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DroppedCandidate {
     pub mcp_name: String,
@@ -623,6 +751,12 @@ pub struct RouteResult {
     pub top_load_account: Option<LoadAccount>,
     #[serde(default)]
     pub envelope: EvidenceEnvelope,
+    /// Routing depth actually used: light | standard | full
+    /// (learned 2026-12-31 from Astral-Router tiered routing depth).
+    #[serde(default)]
+    pub depth: String,
+    #[serde(default)]
+    pub depth_reason: String,
 }
 
 /// Typed intent (borrowed: XingChen Intent category+args schema).
@@ -997,7 +1131,7 @@ CREATE TABLE IF NOT EXISTS skills(
   requires TEXT NOT NULL DEFAULT '', acceptance TEXT NOT NULL DEFAULT '',
   fallback TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
   content_hash TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'manual',
-  provenance TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0);
+  provenance TEXT NOT NULL DEFAULT '', invocation TEXT NOT NULL DEFAULT 'both', updated_at INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS bindings(
   mcp_id INTEGER NOT NULL, skill_id INTEGER NOT NULL,
   priority INTEGER NOT NULL DEFAULT 0, runs INTEGER NOT NULL DEFAULT 0,
@@ -1053,6 +1187,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("runs", "scope_hash", "TEXT NOT NULL DEFAULT ''"),
         ("runs", "scope_version", "INTEGER NOT NULL DEFAULT 1"),
         ("skills", "provenance", "TEXT NOT NULL DEFAULT ''"),
+        ("skills", "invocation", "TEXT NOT NULL DEFAULT 'both'"),
         ("evidence", "proof_level", "INTEGER NOT NULL DEFAULT 2"),
     ] {
         let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -1304,8 +1439,8 @@ impl Store {
 
     pub fn add_skill(&self, s: &Skill) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO skills(name,version,status,triggers,anti_triggers,tags,priority_tag,requires,acceptance,fallback,body,content_hash,source,provenance,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            "INSERT INTO skills(name,version,status,triggers,anti_triggers,tags,priority_tag,requires,acceptance,fallback,body,content_hash,source,provenance,invocation,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             params![
                 s.name,
                 s.version,
@@ -1321,6 +1456,7 @@ impl Store {
                 content_hash(&s.body),
                 s.source,
                 s.provenance,
+                normalize_invocation(&s.invocation),
                 if s.updated_at > 0 { s.updated_at } else { now() }
             ],
         )?;
@@ -1348,7 +1484,7 @@ impl Store {
 
     pub fn list_skills(&self) -> Result<Vec<Skill>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,name,version,status,triggers,anti_triggers,tags,priority_tag,requires,acceptance,fallback,body,content_hash,source,provenance,updated_at FROM skills ORDER BY id",
+            "SELECT id,name,version,status,triggers,anti_triggers,tags,priority_tag,requires,acceptance,fallback,body,content_hash,source,provenance,invocation,updated_at FROM skills ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Skill {
@@ -1367,7 +1503,8 @@ impl Store {
                 content_hash: r.get(12)?,
                 source: r.get(13)?,
                 provenance: r.get(14)?,
-                updated_at: r.get(15)?,
+                invocation: normalize_invocation(&r.get::<_, String>(15)?),
+                updated_at: r.get(16)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -1701,6 +1838,11 @@ pub fn parse_skill_md(text: &str, source: &str) -> Result<Skill> {
         body,
         content_hash: String::new(),
         source: source.to_string(),
+        invocation: if fields.get("disable-model-invocation").map(|v| v=="true").unwrap_or(false) {
+            "user".into()
+        } else {
+            normalize_invocation(fields.get("invocation").map(|v| v.as_str()).unwrap_or("both"))
+        },
         provenance: fields.get("provenance")
             .or_else(|| fields.get("source_url"))
             .or_else(|| fields.get("reference"))
@@ -1751,7 +1893,7 @@ impl Store {
             .find(|x| x.id == id)
             .ok_or_else(|| Error::Msg(format!("skill {id} not found")))?;
         let mut problems = Vec::new();
-        let mut warnings = Vec::new();
+        let mut warnings = lint_skill_quality(s);
         if s.triggers.is_empty() {
             problems.push("missing triggers".into());
         }
@@ -2482,6 +2624,36 @@ pub fn adjacent_tags(tag: &str) -> &'static [&'static str] {
     }
 }
 
+/// Resolve routing depth (learned 2026-12-31 from Astral-Router
+/// smart tiered routing depth): light = fast path for simple tasks
+/// (tier 1-2 only, top-3, no dropped list, no load account -- few
+/// Tokens), standard = current behaviour, full = wide exploration
+/// (top-50 default, full dropped list). "auto" picks by task shape:
+/// short single-intent tasks go light, long/multi-part go full.
+pub fn resolve_route_depth(task: &str, depth: Option<&str>) -> Result<(String, String)> {
+    match depth.map(|d| d.trim().to_lowercase()).as_deref() {
+        None | Some("") | Some("standard") =>
+            Ok(("standard".into(), "default depth".into())),
+        Some("light") => Ok(("light".into(), "explicit light fast path".into())),
+        Some("full") => Ok(("full".into(), "explicit full exploration".into())),
+        Some("auto") => {
+            let lower = task.to_lowercase();
+            let complex = ["分析", "对比", "比较", "全部", "多个", "深度", "审计", "排查",
+                "analyze", "compare", "audit", "all ", "multiple", "deep"]
+                .iter().filter(|k| lower.contains(*k)).count();
+            let chars = task.chars().count();
+            if chars <= 40 && complex == 0 {
+                Ok(("light".into(), format!("auto: short task ({chars} chars), no complexity markers")))
+            } else if chars > 120 || complex >= 2 {
+                Ok(("full".into(), format!("auto: long/multi-part task ({chars} chars, {complex} complexity markers)")))
+            } else {
+                Ok(("standard".into(), format!("auto: mid-size task ({chars} chars)")))
+            }
+        }
+        Some(other) => msg(format!("unknown route depth {other} (light|standard|full|auto)")),
+    }
+}
+
 impl Store {
     /// Route a task to ranked (MCP, skill) combinations.
     ///
@@ -2497,7 +2669,15 @@ impl Store {
         self.route_with_options(task, threshold, None)
     }
     pub fn route_with_options(&self, task: &str, threshold: Option<f64>, limit: Option<usize>) -> Result<RouteResult> {
-        let limit = limit.unwrap_or(DEFAULT_ROUTE_LIMIT).clamp(1, MAX_ROUTE_LIMIT);
+        self.route_with_depth(task, threshold, limit, None)
+    }
+    pub fn route_with_depth(&self, task: &str, threshold: Option<f64>, limit: Option<usize>, depth: Option<&str>) -> Result<RouteResult> {
+        let (depth, depth_reason) = resolve_route_depth(task, depth)?;
+        let limit = match depth.as_str() {
+            "light" => limit.unwrap_or(3).clamp(1, 5),
+            "full" => limit.unwrap_or(50).clamp(1, MAX_ROUTE_LIMIT),
+            _ => limit.unwrap_or(DEFAULT_ROUTE_LIMIT).clamp(1, MAX_ROUTE_LIMIT),
+        };
         if task.trim().is_empty() { return msg("empty task: describe what to do"); }
         let guardrail = guardrail_check(task, "task");
         if !guardrail.allowed {
@@ -2516,7 +2696,12 @@ impl Store {
                 reason: format!("手册状态 {:?} 不可路由（隔离/待审）", s.status) });
         }
         let mcps: Vec<McpServer> = all_mcps.into_iter().filter(|m| m.status.routable()).collect();
-        let skills: Vec<Skill> = all_skills.into_iter().filter(|s| s.status.routable()).collect();
+        for s in all_skills.iter().filter(|s| s.status.routable() && normalize_invocation(&s.invocation) == "user") {
+            dropped.push(DroppedCandidate { mcp_name: "*".into(), skill_name: s.name.clone(),
+                reason: "user-invoked 手册不自动路由（显式 load 才用）".into() });
+        }
+        let skills: Vec<Skill> = all_skills.into_iter()
+            .filter(|s| s.status.routable() && normalize_invocation(&s.invocation) != "user").collect();
         let bindings = self.list_bindings()?;
         let tools_of: std::collections::HashMap<i64, Vec<McpTool>> = mcps.iter()
             .map(|m| (m.id, self.list_tools(m.id).unwrap_or_default())).collect();
@@ -2775,7 +2960,13 @@ impl Store {
             head.extend(tail);
             reranked.extend(head);
         }
-        let candidates = reranked;
+        let total_ranked = reranked.len();
+        let mut light_filtered = 0usize;
+        let candidates: Vec<Candidate> = if depth == "light" {
+            let kept: Vec<Candidate> = reranked.into_iter().filter(|c| c.tier <= 2).collect();
+            light_filtered = total_ranked - kept.len();
+            kept
+        } else { reranked };
         let top_manual_budget_tokens = candidates.first()
             .and_then(|c| skills.iter().find(|s| s.id == c.skill_id))
             .map(|s| estimate_tokens(&s.body).min(DEFAULT_SKILL_BUDGET))
@@ -2785,7 +2976,9 @@ impl Store {
         let no_match = candidates.first().map(|c| c.tier >= 4).unwrap_or(true);
         let match_status = if no_match { "no_match" } else { "matched" }.to_string();
         let (needs_confirmation, confirmation_reason) = if no_match {
-            (true, if candidates.is_empty() {
+            (true, if candidates.is_empty() && depth == "light" && light_filtered > 0 {
+                format!("no_match：light 快路径无 tier1-2 命中（滤掉 {light_filtered} 个 tier3-4 探路/兜底），升级 standard/full 再路由")
+            } else if candidates.is_empty() {
                 "no_match：无候选组合，停下问人（不拿通用兜底冒充命中）".to_string()
             } else {
                 "no_match：仅通用方法论兜底（tier 4），无真实匹配，停下问人".to_string()
@@ -2810,38 +3003,48 @@ impl Store {
             }
         }
         if no_match { limitations.push("no tier 1-3 match; generic fallback is not a match".into()); }
+        if depth == "light" {
+            limitations.push(format!("light depth: tier3-4 filtered ({light_filtered}), dropped list and load account omitted to save tokens; escalate to standard/full for exploration"));
+        }
         limitations.push("proof_level 0 (assertion): ranking only, not execution proof".into());
         if !intent_errors.is_empty() {
             limitations.push(format!("intent schema errors: {}", intent_errors.join("; ")));
         }
-        let top_load_account = candidates.first()
+        let top_load_account = if depth == "light" { None } else { candidates.first()
             .and_then(|c| self.load_skill_sections(c.skill_id, DEFAULT_SKILL_BUDGET, task).ok())
             .map(|l| LoadAccount {
                 skill_id: l.skill_id, skill_name: l.skill_name,
                 budget_tokens: l.budget_tokens, used_tokens: l.used_tokens,
                 total_tokens: l.total_tokens, saved_tokens: l.saved_tokens,
                 saved_pct: l.saved_pct, load_table: l.load_table,
-            });
+            }) };
         // Return-limit (few-Token core): rank everything, return
         // only the head. Totals stay explicit so truncation is
         // never mistaken for "only these exist". A run's frozen
         // scope is built from the returned head; human scope
         // expansion re-routes with a wider limit (expand_scope).
-        let total_candidates = candidates.len();
+        let total_candidates = total_ranked;
         let candidates_truncated = total_candidates > limit;
         let mut candidates = candidates;
         candidates.truncate(limit);
+        if depth == "light" {
+            for c in candidates.iter_mut() { c.reasons.truncate(3); }
+        }
         let total_dropped = dropped.len();
         let mut dropped = dropped;
-        dropped.truncate(DEFAULT_DROPPED_LIMIT);
+        dropped.truncate(match depth.as_str() {
+            "light" => 0,
+            "full" => 200,
+            _ => DEFAULT_DROPPED_LIMIT,
+        });
         if candidates_truncated {
             limitations.push(format!(
                 "candidates truncated: returned top {} of {} (ask with a larger limit to see more)",
                 candidates.len(), total_candidates));
         }
         let envelope = evidence_envelope("route", task,
-            format!("returned {} of {} candidates, matched_tags={:?}, match_status={}, intent={}({:.2})",
-                candidates.len(), total_candidates, matched_tags, match_status, intent.category, intent.confidence),
+            format!("depth={} returned {} of {} candidates, matched_tags={:?}, match_status={}, intent={}({:.2})",
+                depth, candidates.len(), total_candidates, matched_tags, match_status, intent.category, intent.confidence),
             limitations);
         Ok(RouteResult {
             task: task.to_string(),
@@ -2861,7 +3064,164 @@ impl Store {
             intent,
             top_load_account,
             envelope,
+            depth,
+            depth_reason,
         })
+    }
+
+
+    // ------------------------------------------------ MCP-over-MCP gateway
+    //
+    // Learned 2026-12-31 from agentkit-mcp: upstream MCP tools hide
+    // behind search/inspect/call meta-tools instead of being exposed
+    // in full. The host agent sees three gateway tools; upstream
+    // catalogues are searched on demand (compact hits, no schemas),
+    // one tool is inspected before use, and every call passes a
+    // per-call policy (routable server, probed tool only, risk gate,
+    // guardrail over arguments) with an audit record. Execution is
+    // stateless per call (spawn/connect, initialize, tools/call) --
+    // honest v1 limitation, no persistent upstream sessions yet.
+
+    fn gateway_policy(risk: &str) -> (String, String) {
+        match risk {
+            "write" => ("confirm_required".into(),
+                "write tool: gateway_call needs confirm=true".into()),
+            "destructive" => ("confirm_and_reason_required".into(),
+                "destructive tool: gateway_call needs confirm=true and a non-empty reason".into()),
+            _ => ("allow".into(), "read tool: allowed".into()),
+        }
+    }
+
+    /// Search probed upstream tools across routable MCPs. Compact
+    /// hits only (name/risk/short description/policy); full detail
+    /// requires gateway_inspect. Empty query lists read tools first.
+    pub fn gateway_search(&self, query: &str, limit: Option<usize>) -> Result<GatewaySearch> {
+        let limit = limit.unwrap_or(12).clamp(1, 50);
+        let tokens: Vec<String> = query.to_lowercase().split_whitespace()
+            .map(|t| t.to_string()).collect();
+        let mut scored: Vec<(i64, GatewayToolHit)> = Vec::new();
+        for mcp in self.list_mcps()?.into_iter().filter(|m| m.status.routable()) {
+            for tool in self.list_tools(mcp.id)? {
+                let name_l = tool.name.to_lowercase();
+                let desc_l = tool.description.to_lowercase();
+                let mut score = 0i64;
+                for t in &tokens {
+                    if name_l.contains(t) { score += 3; }
+                    if desc_l.contains(t) { score += 1; }
+                    if mcp.name.to_lowercase().contains(t) { score += 1; }
+                }
+                if !tokens.is_empty() && score == 0 { continue; }
+                if tool.risk == "read" { score += 1; }
+                let (decision, _) = Self::gateway_policy(&tool.risk);
+                scored.push((score, GatewayToolHit {
+                    mcp_id: mcp.id, mcp_name: mcp.name.clone(),
+                    tool: tool.name, risk: tool.risk,
+                    description: tool.description.chars().take(120).collect(),
+                    policy: decision,
+                }));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0)
+            .then(a.1.mcp_name.cmp(&b.1.mcp_name)).then(a.1.tool.cmp(&b.1.tool)));
+        let total = scored.len();
+        let results: Vec<GatewayToolHit> = scored.into_iter().take(limit).map(|(_, h)| h).collect();
+        Ok(GatewaySearch {
+            query: query.to_string(), total, returned: results.len(), results,
+            note: "compact hits only; gateway_inspect one tool for full detail, gateway_call passes per-call policy".into(),
+        })
+    }
+
+    /// Inspect one upstream tool before calling it: full probed
+    /// description plus the policy verdict a call would face.
+    pub fn gateway_inspect(&self, mcp_id: i64, tool: &str) -> Result<GatewayInspect> {
+        let mcp = self.list_mcps()?.into_iter().find(|m| m.id == mcp_id)
+            .ok_or_else(|| Error::Msg(format!("mcp {mcp_id} not found")))?;
+        let found = self.list_tools(mcp_id)?.into_iter().find(|t| t.name == tool);
+        match found {
+            None => Ok(GatewayInspect {
+                mcp_id, mcp_name: mcp.name, mcp_status: format!("{:?}", mcp.status),
+                transport: mcp.transport, tool: tool.to_string(), found: false,
+                risk: String::new(), description: String::new(),
+                policy_decision: "deny".into(),
+                policy_reason: "tool not in probed catalogue: gateway never calls unprobed tools (probe the MCP first)".into(),
+            }),
+            Some(t) => {
+                let (decision, reason) = if !mcp.status.routable() {
+                    ("deny".into(), format!("MCP status {:?} not routable", mcp.status))
+                } else { Self::gateway_policy(&t.risk) };
+                Ok(GatewayInspect {
+                    mcp_id, mcp_name: mcp.name, mcp_status: format!("{:?}", mcp.status),
+                    transport: mcp.transport, tool: t.name, found: true,
+                    risk: t.risk, description: t.description,
+                    policy_decision: decision, policy_reason: reason,
+                })
+            }
+        }
+    }
+
+    /// Call one upstream tool through the gateway. Policy is checked
+    /// on every call and audited either way; a denied call never
+    /// reaches the upstream server.
+    pub fn gateway_call(&self, mcp_id: i64, tool: &str, arguments: serde_json::Value,
+                        confirm: bool, reason: &str) -> Result<GatewayCallResult> {
+        let inspect = self.gateway_inspect(mcp_id, tool)?;
+        let deny = |decision: &str, why: String| -> GatewayCallResult {
+            self.audit("gateway", "gateway_call_denied",
+                &format!("mcp={} tool={} decision={} {}", mcp_id, tool, decision, why));
+            GatewayCallResult {
+                mcp_id, mcp_name: inspect.mcp_name.clone(), tool: tool.to_string(),
+                risk: inspect.risk.clone(), allowed: false, executed: false,
+                policy_decision: decision.to_string(), detail: why, upstream: None,
+            }
+        };
+        if inspect.policy_decision == "deny" {
+            return Ok(deny("deny", inspect.policy_reason.clone()));
+        }
+        if inspect.policy_decision == "confirm_required" && !confirm {
+            return Ok(deny("confirm_required", inspect.policy_reason.clone()));
+        }
+        if inspect.policy_decision == "confirm_and_reason_required"
+            && (!confirm || reason.trim().is_empty()) {
+            return Ok(deny("confirm_and_reason_required", inspect.policy_reason.clone()));
+        }
+        let guardrail = guardrail_check(&arguments.to_string(), "task");
+        if !guardrail.allowed {
+            return Ok(deny("deny", format!("guardrail blocked arguments: {}",
+                guardrail.violations.join("; "))));
+        }
+        let mcp = self.list_mcps()?.into_iter().find(|m| m.id == mcp_id)
+            .ok_or_else(|| Error::Msg(format!("mcp {mcp_id} not found")))?;
+        let timeout = Duration::from_secs(30);
+        let probe = if mcp.transport == "http" {
+            probe_http_mcp_deep(&mcp.command, timeout, Some((tool, arguments)))
+        } else {
+            probe_stdio_mcp_deep(&mcp.command, timeout, Some((tool, arguments)))
+        };
+        match probe {
+            Ok(p) => {
+                let (ok, detail) = p.deep.map(|d| (d.ok, d.detail))
+                    .unwrap_or((false, "no deep call result".into()));
+                self.audit("gateway", "gateway_call",
+                    &format!("mcp={} tool={} risk={} ok={} reason={}", mcp_id, tool, inspect.risk, ok, reason));
+                Ok(GatewayCallResult {
+                    mcp_id, mcp_name: inspect.mcp_name, tool: tool.to_string(),
+                    risk: inspect.risk, allowed: true, executed: true,
+                    policy_decision: inspect.policy_decision,
+                    detail: if ok { "upstream call ok".into() } else { "upstream call failed".into() },
+                    upstream: Some(detail),
+                })
+            }
+            Err(e) => {
+                self.audit("gateway", "gateway_call_error",
+                    &format!("mcp={} tool={} error={}", mcp_id, tool, e));
+                Ok(GatewayCallResult {
+                    mcp_id, mcp_name: inspect.mcp_name, tool: tool.to_string(),
+                    risk: inspect.risk, allowed: true, executed: false,
+                    policy_decision: inspect.policy_decision,
+                    detail: format!("upstream unreachable: {e}"), upstream: None,
+                })
+            }
+        }
     }
 
     /// Budgeted section loading: return manual sections that fit
@@ -3194,7 +3554,7 @@ impl Store {
                 body: format!("# {name}\n\n## 思路\n先确认目标与边界，再按检查点推进，每一步记录证据。\n\n## 检查点\n1. 入口定位\n2. 关键判断分支\n3. 结论复现\n\n## 失败预案\n同标签换手册，相邻标签探路，全部失败汇总上报。\n"),
                 content_hash: String::new(),
                 source: "builtin".into(),
-                provenance: "builtin sample set (glovebox seed_sample)".into(),
+                provenance: "builtin sample set (glovebox seed_sample)".into(), invocation: "both".into(),
                 updated_at: 0,
             };
             ids.push(self.add_skill(&skill)?);
@@ -4078,7 +4438,7 @@ impl Store {
                     tags: e.tags.clone(), priority_tag: false, requires: e.requires.clone(),
                     acceptance: e.acceptance.clone(), fallback: e.fallback.clone(),
                     body: e.body.clone(), content_hash: String::new(),
-                    source: "registry".into(), provenance: e.provenance.clone(), updated_at: 0,
+                    source: "registry".into(), provenance: e.provenance.clone(), invocation: "both".into(), updated_at: 0,
                 })?;
                 self.audit(&e.name, "registry_installed",
                     &format!("v{} {} (human approval required)", e.version, status.as_str()));
@@ -4588,7 +4948,7 @@ pub fn run_fault_injection() -> Result<FaultReport> {
             triggers: vec!["逆向".into()], anti_triggers: vec![], tags: vec!["逆向".into()],
             priority_tag: false, requires: vec![], acceptance: "x".into(), fallback: "y".into(),
             body: "# 新范围手册\n\n足够长的正文用于路由与范围扩宽故障注入验证。".into(),
-            content_hash: String::new(), source: "manual".into(), provenance: "fault-injection fixture".into(), updated_at: 0,
+            content_hash: String::new(), source: "manual".into(), provenance: "fault-injection fixture".into(), invocation: "both".into(), updated_at: 0,
         })?;
         store.bind(new_mcp, new_skill, true)?;
         // Chain to the out-of-scope MCP is blocked before expansion.
@@ -4890,7 +5250,7 @@ impl Store {
                     body: format!("# {name}\n\n验收：{acceptance}\n\n全文见用户原始 Skill 包，本条为入库蒸馏版（触发/标签/绑定/验收）。\n"),
                     content_hash: String::new(),
                     source: "import".into(),
-                    provenance: "user skill packs distilled 2026-12-28; docs/reverse-vertical.md".into(),
+                    provenance: "user skill packs distilled 2026-12-28; docs/reverse-vertical.md".into(), invocation: "both".into(),
                     updated_at: 0,
                 })?
             };
@@ -5035,7 +5395,7 @@ impl Store {
                     body: format!("# {name}\n\n验收/隔离原因：{acceptance}\n\n全文见用户原始 Skill 包，本条为安全扫后蒸馏登记版；隔离本未执行其脚本、未入库原文。\n"),
                     content_hash: String::new(),
                     source: "import".into(),
-                    provenance: "wudi/rar pack per-book audit 2026-12-28; docs/wudi-pack-audit-2026-12-28.md".into(),
+                    provenance: "wudi/rar pack per-book audit 2026-12-28; docs/wudi-pack-audit-2026-12-28.md".into(), invocation: "both".into(),
                     updated_at: 0,
                 })?
             };

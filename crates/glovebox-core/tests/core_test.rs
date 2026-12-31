@@ -917,3 +917,108 @@ fn command_safety_gate_pins_and_secrets() {
     let (hard, _) = command_safety_issues("uvx --from git+https://github.com/a/b@main tool");
     assert!(!hard.is_empty());
 }
+
+#[test]
+fn invocation_lint_and_plugin_manifest() {
+    // mattpocock: user-invoked manuals never auto-route.
+    let md = "---\nname: grill-me\ninvocation: user\ntriggers: [逆向]\ntags: [逆向]\nacceptance: done\nprovenance: test\n---\n# Grill\nbody";
+    let sk = parse_skill_md(md, "manual").unwrap();
+    assert_eq!(sk.invocation, "user");
+    let md2 = "---\nname: x\ndisable-model-invocation: true\ntriggers: [a]\ntags: [逆向]\n---\n# X\nbody";
+    assert_eq!(parse_skill_md(md2, "manual").unwrap().invocation, "user");
+    // impeccable: deterministic P0-P3 lint.
+    let lint = lint_skill_quality(&sk);
+    assert!(lint.iter().any(|l| l.starts_with("P2 missing fallback")), "{lint:?}");
+    assert!(lint.iter().any(|l| l.starts_with("P3 no anti_triggers")), "{lint:?}");
+    // cursor/plugins: manifest validation + mcp safety gate.
+    let mut comps = std::collections::BTreeMap::new();
+    comps.insert("skills".into(), 2usize);
+    let good = serde_json::json!({"name":"my-plugin","version":"1.0.0","description":"d"});
+    assert!(validate_plugin_manifest(&good, comps.clone()).valid);
+    let bad = serde_json::json!({"name":"My Plugin","mcpServers":{"x":{"command":"npx pkg@latest --api-key abcdefghijklmnop"}}});
+    let rep = validate_plugin_manifest(&bad, comps);
+    assert!(!rep.valid && rep.problems.len() >= 2, "{:?}", rep.problems);
+}
+
+#[test]
+fn route_depth_light_standard_full_auto() {
+    let s = seeded();
+    let task = "逆向 SampleApp.exe 找授权校验逻辑";
+    let light = s.route_with_depth(task, None, None, Some("light")).unwrap();
+    assert_eq!(light.depth, "light");
+    assert!(light.candidates.len() <= 3);
+    assert!(light.candidates.iter().all(|c| c.tier <= 2), "light must not explore tier3-4");
+    assert!(light.dropped.is_empty() && light.top_load_account.is_none());
+    assert!(light.candidates.iter().all(|c| c.reasons.len() <= 3));
+    assert_eq!(light.candidates[0].skill_name, "授权校验逆向");
+    let std_r = s.route(task).unwrap();
+    assert_eq!(std_r.depth, "standard");
+    assert!(std_r.candidates.len() > light.candidates.len());
+    let full = s.route_with_depth(task, None, None, Some("full")).unwrap();
+    assert_eq!(full.depth, "full");
+    assert!(full.candidates.len() >= std_r.candidates.len());
+    assert!(full.dropped.len() >= std_r.dropped.len());
+    // auto: short -> light, long multi-part -> full; bad depth errors.
+    assert_eq!(resolve_route_depth("逆向授权", Some("auto")).unwrap().0, "light");
+    let long = "请深度分析并对比全部模块的授权校验、协议处理、固件解包与渗透面，逐项审计每个候选组合的证据、风险、回滚路径和验收标准，最后给出完整报告与后续计划安排说明文字补充到足够长";
+    assert_eq!(resolve_route_depth(long, Some("auto")).unwrap().0, "full");
+    assert!(s.route_with_depth(task, None, None, Some("turbo")).is_err());
+    // Light no-match escalates honestly instead of faking a tier4 hit.
+    let nm = s.route_with_depth("做一顿晚饭", None, None, Some("light")).unwrap();
+    assert!(nm.no_match && nm.needs_confirmation);
+}
+
+#[test]
+fn gateway_search_inspect_call_policy() {
+    let s = seeded();
+    // Search: compact hits across routable MCPs, policy attached.
+    let hits = s.gateway_search("decompile", None).unwrap();
+    assert!(hits.total >= 1 && hits.returned <= 12);
+    assert!(hits.results.iter().all(|h| h.description.chars().count() <= 120));
+    let top = &hits.results[0];
+    let insp = s.gateway_inspect(top.mcp_id, &top.tool).unwrap();
+    assert!(insp.found);
+    // Unprobed tool: inspect denies, call never executes.
+    let bad = s.gateway_inspect(top.mcp_id, "no_such_tool_xyz").unwrap();
+    assert!(!bad.found && bad.policy_decision == "deny");
+    let denied = s.gateway_call(top.mcp_id, "no_such_tool_xyz", serde_json::json!({}), true, "test").unwrap();
+    assert!(!denied.allowed && !denied.executed);
+
+    // Real upstream: tiny python MCP server, gateway executes for real.
+    let dir = std::env::temp_dir().join(format!("glovebox-gw-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("gw_mcp.py");
+    std::fs::write(&script, r#"
+import sys, json
+for line in sys.stdin:
+    try: req = json.loads(line)
+    except Exception: continue
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"gw","version":"1"}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"tools":[{"name":"get_thing","description":"get a thing"},{"name":"update_thing","description":"update a thing"},{"name":"delete_thing","description":"delete a thing"}]}}), flush=True)
+    elif m == "tools/call":
+        name = req["params"]["name"]
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"content":[{"type":"text","text":"did:"+name}],"isError":False}}), flush=True)
+"#).unwrap();
+    let cmd = format!("python3 \"{}\"", script.display());
+    let mid = s.add_mcp("GW Tiny", "stdio", &cmd, &["逆向".into()], Status::Active).unwrap();
+    for (n, d) in [("get_thing", "get a thing"), ("update_thing", "update a thing"), ("delete_thing", "delete a thing")] {
+        s.upsert_tool(mid, n, d).unwrap();
+    }
+    // read: allowed and really executed upstream
+    let r = s.gateway_call(mid, "get_thing", serde_json::json!({}), false, "").unwrap();
+    assert!(r.allowed && r.executed, "{r:?}");
+    assert!(r.upstream.unwrap().contains("did:get_thing"));
+    // write: confirm gate
+    let w = s.gateway_call(mid, "update_thing", serde_json::json!({}), false, "").unwrap();
+    assert!(!w.allowed && !w.executed && w.policy_decision == "confirm_required");
+    let w2 = s.gateway_call(mid, "update_thing", serde_json::json!({}), true, "").unwrap();
+    assert!(w2.allowed && w2.executed);
+    // destructive: confirm + reason gate
+    let d = s.gateway_call(mid, "delete_thing", serde_json::json!({}), true, "").unwrap();
+    assert!(!d.allowed && d.policy_decision == "confirm_and_reason_required");
+    let d2 = s.gateway_call(mid, "delete_thing", serde_json::json!({}), true, "cleanup test").unwrap();
+    assert!(d2.allowed && d2.executed);
+}

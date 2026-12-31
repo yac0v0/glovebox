@@ -107,6 +107,41 @@ fn main() {
             let id: i64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             store.run_trajectory(id)
         }
+        "validate-plugin" => {
+            // validate-plugin <dir>: cursor/plugins-style bundle check,
+            // read-only. Manifest at .cursor-plugin/plugin.json or
+            // plugin.json; components auto-discovered by folder.
+            let dir = args.get(1).cloned().unwrap_or_default();
+            (|| -> Result<String> {
+            let root = std::path::Path::new(&dir);
+            let manifest_path = [root.join(".cursor-plugin/plugin.json"), root.join("plugin.json")]
+                .into_iter().find(|p| p.exists());
+            match manifest_path {
+                None => Err(Error::Msg(format!("no plugin manifest in {dir}"))),
+                Some(mp) => {
+                    let text = std::fs::read_to_string(&mp).map_err(Error::Io)?;
+                    let manifest: Value = serde_json::from_str(&text)
+                        .map_err(|e| Error::Msg(format!("manifest parse: {e}")))?;
+                    let count_files = |sub: &str, ext: &str| -> usize {
+                        std::fs::read_dir(root.join(sub)).map(|rd| rd.flatten()
+                            .filter(|e| e.path().extension().map(|x| x == ext).unwrap_or(false)).count())
+                            .unwrap_or(0)
+                    };
+                    let skill_dirs = std::fs::read_dir(root.join("skills")).map(|rd| rd.flatten()
+                        .filter(|e| e.path().join("SKILL.md").exists()).count()).unwrap_or(0);
+                    let mut components = std::collections::BTreeMap::new();
+                    components.insert("skills".into(), skill_dirs);
+                    components.insert("rules".into(), count_files("rules", "mdc") + count_files("rules", "md"));
+                    components.insert("agents".into(), count_files("agents", "md"));
+                    components.insert("commands".into(), count_files("commands", "md"));
+                    components.insert("hooks".into(), if root.join("hooks/hooks.json").exists() { 1 } else { 0 });
+                    components.insert("mcp".into(), if root.join("mcp.json").exists() || root.join(".mcp.json").exists() { 1 } else { 0 });
+                    let report = validate_plugin_manifest(&manifest, components);
+                    Ok(serde_json::to_string_pretty(&report).unwrap())
+                }
+            }
+            })()
+        }
         "doctor" => {
             // doctor [--save-baseline <file>] [--baseline <file>]
             let mut save: Option<String> = None; let mut base: Option<String> = None;
@@ -251,6 +286,7 @@ fn main() {
             // (total_candidates says how many ranked in full).
             let mut threshold: Option<f64> = None;
             let mut limit: Option<usize> = None;
+            let mut depth: Option<String> = None;
             let mut parts: Vec<String> = Vec::new();
             let mut i = 1;
             while i < args.len() {
@@ -258,9 +294,11 @@ fn main() {
                     threshold = args[i + 1].parse().ok(); i += 2;
                 } else if args[i] == "--limit" && i + 1 < args.len() {
                     limit = args[i + 1].parse().ok(); i += 2;
+                } else if args[i] == "--depth" && i + 1 < args.len() {
+                    depth = Some(args[i + 1].clone()); i += 2;
                 } else { parts.push(args[i].clone()); i += 1; }
             }
-            store.route_with_options(&parts.join(" "), threshold, limit)
+            store.route_with_depth(&parts.join(" "), threshold, limit, depth.as_deref())
                 .map(|r| serde_json::to_string_pretty(&r).unwrap())
         }
         "config" => {
@@ -444,7 +482,7 @@ fn main() {
 fn tool_defs() -> Value {
     json!([
         {"name":"route_task","description":"Route a task to ranked (MCP, skill) combinations: bound skills first, same-tag, adjacent-tag exploration. Returns top candidates (default 12, total_candidates/candidates_truncated say the full count) with scores, reasons, explicit no_match flag, guardrail verdict and evidence envelope (coverage/limitations). Generic tier-4 fallback is never a match.",
-         "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"confidence_threshold":{"type":"number","description":"low-confidence stop-and-ask threshold 0..1, 0=off; omit to use persisted config"},"limit":{"type":"integer","description":"candidates to return, default 12, clamped 1..200; only raise when you truly need more alternatives"}},"required":["task"]}},
+         "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"confidence_threshold":{"type":"number","description":"low-confidence stop-and-ask threshold 0..1, 0=off; omit to use persisted config"},"limit":{"type":"integer","description":"candidates to return, default 12, clamped 1..200; only raise when you truly need more alternatives"},"depth":{"type":"string","enum":["light","standard","full","auto"],"description":"routing depth: light=fast path tier1-2 top-3 no dropped/load-account (few tokens, simple tasks), standard=default, full=wide exploration top-50 full dropped, auto=pick by task shape"}},"required":["task"]}},
         {"name":"report_outcome","description":"Report a finished run as evidence; updates the (MCP, skill) combination success rate.",
          "inputSchema":{"type":"object","properties":{"task":{"type":"string"},"mcp_id":{"type":"integer"},"skill_id":{"type":"integer"},"tier":{"type":"integer"},"success":{"type":"boolean"},"detail":{"type":"string"},"proof_level":{"type":"integer","description":"0 assertion,1 checked,2 executed,3 proven; below 2 does not move combo stats"}},"required":["task","mcp_id","skill_id","success"]}},
         {"name":"start_run","description":"Start a run: pins the top routed (MCP, skill) combination and returns run_id for checkpoints/outcomes.",
@@ -484,7 +522,13 @@ fn tool_defs() -> Value {
         {"name":"replay_skills","description":"Replay validation: route every routable manual's own trigger phrases and report top1/top3 wake rates and misses by name. Read-only; proves triggers wake manuals, not task quality.",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"similar_report","description":"Rank multi-source similar-project observations by real signals (stars/recency/corroboration); uncited rows drop. Observations are host-collected; kernel stays offline.",
-         "inputSchema":{"type":"object","properties":{"observations":{"type":"array","items":{"type":"object"}}},"required":["observations"]}}
+         "inputSchema":{"type":"object","properties":{"observations":{"type":"array","items":{"type":"object"}}},"required":["observations"]}},
+        {"name":"gateway_search","description":"MCP-over-MCP gateway: search probed upstream tools across routable MCPs. Compact hits only (mcp/tool/risk/policy), upstream schemas never dumped in full. Empty query lists read tools first.",
+         "inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","description":"default 12, clamped 1..50"}}}},
+        {"name":"gateway_inspect","description":"Inspect one upstream tool before calling: full probed description + per-call policy verdict (allow/confirm_required/confirm_and_reason_required/deny). Unprobed tools are denied.",
+         "inputSchema":{"type":"object","properties":{"mcp_id":{"type":"integer"},"tool":{"type":"string"}},"required":["mcp_id","tool"]}},
+        {"name":"gateway_call","description":"Call one upstream tool through the gateway. Every call passes policy (routable MCP, probed tool only, read=allow, write=confirm, destructive=confirm+reason, guardrail over arguments) and is audited; denied calls never reach upstream.",
+         "inputSchema":{"type":"object","properties":{"mcp_id":{"type":"integer"},"tool":{"type":"string"},"arguments":{"type":"object"},"confirm":{"type":"boolean"},"reason":{"type":"string"}},"required":["mcp_id","tool"]}}
     ])
 }
 
@@ -492,8 +536,8 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> std::result::Result<Val
     let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
     match name {
         "route_task" => store
-            .route_with_options(&s("task"), args["confidence_threshold"].as_f64(),
-                args["limit"].as_u64().map(|n| n as usize))
+            .route_with_depth(&s("task"), args["confidence_threshold"].as_f64(),
+                args["limit"].as_u64().map(|n| n as usize), args["depth"].as_str())
             .map(|r| serde_json::to_value(r).unwrap())
             .map_err(|e| e.to_string()),
         "report_outcome" => store
@@ -592,6 +636,17 @@ fn call_tool(store: &Store, name: &str, args: &Value) -> std::result::Result<Val
                 .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(similar_report(&obs)).unwrap())
         }
+        "gateway_search" => store
+            .gateway_search(&s("query"), args["limit"].as_u64().map(|n| n as usize))
+            .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
+        "gateway_inspect" => store
+            .gateway_inspect(args["mcp_id"].as_i64().unwrap_or(0), &s("tool"))
+            .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
+        "gateway_call" => store
+            .gateway_call(args["mcp_id"].as_i64().unwrap_or(0), &s("tool"),
+                if args["arguments"].is_object() { args["arguments"].clone() } else { json!({}) },
+                args["confirm"].as_bool().unwrap_or(false), &s("reason"))
+            .map(|r| serde_json::to_value(r).unwrap()).map_err(|e| e.to_string()),
         other => Err(format!("unknown tool {other}")),
     }
 }
